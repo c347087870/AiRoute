@@ -125,6 +125,10 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
           vision: model.vision === true,
           // 上游标的免费额度模型：面板据此打「免费」标签（Qoder 的 q*model 就是这类）
           ...model.isFree === true ? { is_free: true } : {},
+          // Trae 身份白名单把免费身份排除：该模型要付费订阅身份才能用
+          ...model.needSubscription === true ? { need_subscription: true } : {},
+          // 上游限免活动（折扣后费率为 0）
+          ...model.limitedFree === true ? { limited_free: true } : {},
           // 上游明确禁用的模型：照样列出来并说明原因，比「选到才报错」清晰
           ...model.disabledReason ? { disabled_reason: model.disabledReason } : {},
         }
@@ -379,6 +383,9 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
               dead: state.deadModels[`${provider}/${model.id}`] > Date.now(),
               // 面板的「免费」标签与「上游禁用原因」：两者都来自插件目录
               ...model.isFree === true ? { isFree: true } : {},
+              // Trae 的「需订阅身份」「限免活动」标记：插件目录原样透传
+              ...model.needSubscription === true ? { needSubscription: true } : {},
+              ...model.limitedFree === true ? { limitedFree: true } : {},
               ...model.disabledReason ? { disabledReason: model.disabledReason } : {},
               // 上游声明的思考档位：Provider 弹窗的档位下拉与 /v1/models 的声明都用它
               ...model.reasoning?.efforts?.length

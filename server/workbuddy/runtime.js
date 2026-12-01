@@ -1725,7 +1725,9 @@ function getEnabledModelsWithEfforts(realm) {
       ...m,
       realm: scope,
       efforts: catalogMod.supportedEffortsOf(m.id, upstreamEfforts),
-      defaultEffort: catalogMod.defaultEffortOf(m.id, upstreamEfforts, entry && entry.defaultEffort)
+      defaultEffort: catalogMod.defaultEffortOf(m.id, upstreamEfforts, entry && entry.defaultEffort),
+      // 上游促销限免标记（/v3/config modelPromotions）随目录条目带出，供面板打「限免」标签
+      ...(entry && entry.limitedFree === true ? { limitedFree: true } : {})
     }
   })
 }

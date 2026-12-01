@@ -11,7 +11,7 @@
 //   Qoder:
 //     ① qoder.com/changelog —— Next.js RSC payload，带 tag_name/published_at/type
 //       结构化数据，type=ide 即桌面 IDE 版本
-//     ② 本机已安装的 Qoder（Qoder Launcher/state.ini 的 targetVersion）
+//     ② 本机已安装的 Qoder（Qoder CN Launcher/state.ini 的 targetVersion）
 //
 // 刷新结果落盘 channels-data/channel-versions.json，进程启动与每日定时各跑一次；
 // 拉取失败静默沿用上一次结果（网络抖动不该让登录立刻坏掉）。
@@ -23,9 +23,9 @@ const os = require('os')
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'
 // 内置默认值：上游拉不到时的底线。随代码更新，新版本以同步结果为准。
 const FALLBACK = {
-  trae: { appVersion: '3.4.9', pluginVersion: '2.3.97430' },
+  trae: { appVersion: '3.4.28', pluginVersion: '2.3.110868' },
   // Qoder 客户端版本（0.x 体系）。不要填 changelog 里的 1.x，那是 IDE 内核线。
-  qoder: { appVersion: '0.5.3' },
+  qoder: { appVersion: '0.5.21' },
 }
 const REFRESH_INTERVAL_MS = 24 * 3600 * 1000
 
@@ -150,14 +150,22 @@ async function fetchQoderChangelogVersion() {
   return latest.version.raw
 }
 
+// 新装（0.5.x 起）把 launcher 配置搬到了 `Qoder CN\Qoder CN Launcher`；老装残留
+// 在 `Qoder\Qoder Launcher`。两个都可能存在，必须「新装优先」——否则老残留里的
+// 0.4.11 会一直覆盖真实版本，看起来「读到了」，实际比读不到更糟。
 function readQoderLocalVersion() {
-  try {
-    const ini = fs.readFileSync(path.join(process.env.LOCALAPPDATA || '', 'Qoder', 'Qoder Launcher', 'state.ini'), 'utf8')
-    const m = ini.match(/targetVersion=(\d+\.\d+\.\d+)/)
-    return m ? m[1] : null
-  } catch {
-    return null
+  const candidates = [
+    path.join(process.env.LOCALAPPDATA || '', 'Qoder CN', 'Qoder CN Launcher', 'state.ini'),
+    path.join(process.env.LOCALAPPDATA || '', 'Qoder', 'Qoder Launcher', 'state.ini'),
+  ]
+  for (const file of candidates) {
+    try {
+      const ini = fs.readFileSync(file, 'utf8')
+      const m = ini.match(/targetVersion=(\d+\.\d+\.\d+)/)
+      if (m) return m[1]
+    } catch { /* 下一个候选 */ }
   }
+  return null
 }
 
 // ── 汇总与缓存 ──
@@ -278,9 +286,12 @@ function createVersionSync(dataDir, { logger = console } = {}) {
 
   function start() {
     cached = readCache()
-    // 启动即刷（异步，不阻塞渠道初始化）；之后每天一次
+    // 启动即刷（异步，不阻塞渠道初始化）；之后每天一次。
+    // 定时器必须 force：setInterval 的 24h 从 start() 起算，而 refresh 内部的
+    // 24h 判定用的是 lastAt（=刷新完成时刻，晚于 start 几秒），差值总差那几秒
+    // → 到点会早退且不更新 lastAt，实际变成每 48 小时才刷一次。
     void refresh()
-    timer = setInterval(() => void refresh(), REFRESH_INTERVAL_MS)
+    timer = setInterval(() => void refresh({ force: true }), REFRESH_INTERVAL_MS)
     timer.unref?.()
   }
 

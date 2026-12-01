@@ -424,6 +424,8 @@
                 class="ch-speed"
               >{{ testTimingInline(modelTestResults[row.provider + '/' + row.model.id]) }}</span>
               <span v-if="row.model.isFree" class="ch-tag free">免费</span>
+              <span v-if="row.model.needSubscription" class="ch-tag" title="该模型需要付费订阅身份，免费账号调用会被上游冷却">订阅</span>
+              <span v-if="row.model.limitedFree" class="ch-tag free" title="上游限时免费活动中">限免</span>
             </button>
           </div>
           <div v-else class="text-muted ch-enabled-empty">
@@ -493,6 +495,8 @@
                 class="ch-speed"
               >{{ testTimingInline(modelTestResults[group.id + '/' + m.id]) }}</span>
               <span v-if="m.isFree" class="ch-tag free">免费</span>
+              <span v-if="m.needSubscription" class="ch-tag" title="该模型需要付费订阅身份，免费账号调用会被上游冷却">订阅</span>
+              <span v-if="m.limitedFree" class="ch-tag free" title="上游限时免费活动中">限免</span>
               <span v-if="m.dead" class="ch-tag bad">已失效</span>
               <!-- 失活：点标签恢复（外层按钮的点击是开关模型，必须 stop） -->
               <span
@@ -1396,7 +1400,9 @@ async function loadWorkbuddyModels() {
         id: model.id,
         name: model.displayName || model.name || model.id,
         disabled: !enabledIds.has(model.id),
-        dead: false
+        dead: false,
+        // 上游促销限免标记（/api/workbuddy/models 的模型条目直接携带）
+        ...(model.limitedFree === true ? { limitedFree: true } : {})
       }))
     } catch {
       /* 该区域没有账号：不显示这个组 */

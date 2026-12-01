@@ -3377,6 +3377,101 @@ async function main() {
     }
   })
 
+  test('client.promoScheduleActive：日期窗 / 每日时段窗（含跨零点）/ 无日程', () => {
+    const { promoScheduleActive } = clientMod
+    // 日期窗（ISO 带 +08:00 偏移，Date 直接解析）：窗内生效、窗外失效
+    const win = { timezone: 'Asia/Shanghai', validFrom: '2026-12-01T00:00:00+08:00', validUntil: '2027-01-01T00:00:00+08:00' }
+    assert.strictEqual(promoScheduleActive(win, new Date('2026-12-15T04:00:00Z')), true, '窗内生效')
+    assert.strictEqual(promoScheduleActive(win, new Date('2026-11-29T16:00:00Z')), false, 'validFrom 之前不生效')
+    assert.strictEqual(promoScheduleActive(win, new Date('2026-12-31T16:00:00Z')), false, 'validUntil 起不生效')
+    // 每日时段窗 23:00–7:50（跨零点）：东八区 02:30 生效、20:00 不生效
+    const night = { timezone: 'Asia/Shanghai', daily: [{ start: '23:00', end: '7:50' }] }
+    assert.strictEqual(promoScheduleActive(night, new Date('2026-12-01T18:30:00Z')), true, '跨零点时段窗内生效')
+    assert.strictEqual(promoScheduleActive(night, new Date('2026-12-01T12:00:00Z')), false, '时段窗外不生效')
+    // 非 Asia/Shanghai 时区不判时段（保守放行）；无 schedule 视为长期有效
+    assert.strictEqual(promoScheduleActive({ timezone: 'UTC', daily: [{ start: '00:00', end: '01:00' }] }), true)
+    assert.strictEqual(promoScheduleActive(undefined), true)
+    assert.strictEqual(promoScheduleActive(null), true)
+  })
+
+  test('client.limitedFreeMapOf：只收 factor=0 且启用的当期折扣，排除过期 / 非折扣 / 折价', () => {
+    const { limitedFreeMapOf } = clientMod
+    const now = new Date('2026-12-15T04:00:00Z')
+    const promos = [
+      { id: 'free', kind: 'discount', enabled: true, discount: { factor: 0 }, schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-12-01T00:00:00+08:00', validUntil: '2027-01-01T00:00:00+08:00' }, modelIds: ['hy4flash-free'] },
+      { id: 'expired', kind: 'discount', enabled: true, discount: { factor: 0 }, schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-10-02T00:00:00+08:00', validUntil: '2026-10-08T00:00:00+08:00' }, modelIds: ['space-bunny'] },
+      { id: 'half', kind: 'discount', enabled: true, discount: { factor: 0.5 }, modelIds: ['glm-5.2'] },
+      { id: 'disabled', kind: 'discount', enabled: false, discount: { factor: 0 }, modelIds: ['nope'] },
+      { id: 'not-discount', kind: 'gift', enabled: true, discount: { factor: 0 }, modelIds: ['nope2'] }
+    ]
+    const map = limitedFreeMapOf(promos, now)
+    assert.strictEqual(map.size, 1)
+    assert.strictEqual(map.get('hy4flash-free'), true)
+  })
+
+  await testAsync('client.fetchV3ConfigModels：modelPromotions factor=0 给模型打 limitedFree（真实发起 HTTP）', async () => {
+    const http = require('http')
+    const savedNoProxy = process.env.NO_PROXY
+    process.env.NO_PROXY = '127.0.0.1,localhost'
+    process.env.no_proxy = '127.0.0.1,localhost'
+    const server = http.createServer((req, res) => {
+      req.on('data', () => {})
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            models: [
+              { id: 'hy4flash-free', name: 'Hy4 Flash 免费版', credits: 'x0.03' },
+              { id: 'hy4flash', name: 'Hy4 Flash', credits: 'x0.03' },
+              { id: 'glm-5.2', name: 'GLM-5.2', credits: 'x0.79' }
+            ],
+            modelPromotions: [
+              { id: 'hy4-flash-free-trial-202612', kind: 'discount', enabled: true, priority: 200, badge: { color: '#FF0000', label: '限时免费' }, discount: { discountedCredits: '0x', displayMode: 'replace', factor: 0 }, schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-12-01T00:00:00+08:00', validUntil: '2027-01-01T00:00:00+08:00' }, modelIds: ['hy4flash-free'] },
+              { id: 'glm-52-night-discount-202607', kind: 'discount', enabled: true, priority: 100, badge: { color: '#1E90FF', label: '夜间折扣' }, discount: { discountedCredits: '0.50x', displayMode: 'strikethrough', factor: 0.5 }, schedule: { timezone: 'Asia/Shanghai', daily: [{ start: '23:00', end: '7:50' }] }, modelIds: ['glm-5.2'] }
+            ]
+          }
+        }))
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = server.address().port
+    try {
+      const list = await clientMod.fetchV3ConfigModels(`http://127.0.0.1:${port}`, makeAuth('cn-promo'), {})
+      const byId = new Map(list.map(m => [m.id, m]))
+      assert.strictEqual(byId.get('hy4flash-free').limitedFree, true, '限免模型应被打标')
+      assert.strictEqual(byId.get('hy4flash').limitedFree, undefined, '未参与促销的模型不带标记')
+      assert.strictEqual(byId.get('glm-5.2').limitedFree, undefined, '折价（factor≠0）不算限免')
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+      if (savedNoProxy === undefined) delete process.env.NO_PROXY
+      else process.env.NO_PROXY = savedNoProxy
+      delete process.env.no_proxy
+    }
+  })
+
+  test('runtime.getEnabledModelsWithEfforts：目录条目的 limitedFree 透传到启用清单', () => {
+    const runtimeMod = require(path.join(wbDir, 'runtime.js'))
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-lf-'))
+    runtimeMod.__resetForTest()
+    try {
+      runtimeMod.init({ dataDir: tmp })
+      const r = runtimeMod.getRuntime()
+      r.models.byRealm = {
+        cn: { ts: Date.now(), list: [{ id: 'hy4flash-free', limitedFree: true }, { id: 'hy4flash' }], efforts: {}, defaultEfforts: {} }
+      }
+      runtimeMod.setEnabledModels([{ id: 'hy4flash-free' }, { id: 'hy4flash' }], 'cn')
+      const rows = runtimeMod.getEnabledModelsWithEfforts('cn')
+      const free = rows.find(m => m.id === 'hy4flash-free')
+      const paid = rows.find(m => m.id === 'hy4flash')
+      assert.strictEqual(free.limitedFree, true, '限免标记应随条目带出')
+      assert.strictEqual(paid.limitedFree, undefined)
+    } finally {
+      runtimeMod.__resetForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   await testAsync('client 计费路径：国际版无 /v2 优先，404 回落 /v2（真实发起 HTTP）', async () => {
     const http = require('http')
     // 本机回环必须绕过代理，否则请求会走 http_proxy 而测不到真实路径
@@ -3531,10 +3626,13 @@ async function main() {
       const m = now.getMonth()
       const at = (year, month, day) => new Date(year, month, day, 12, 0, 0).getTime()
 
-      // 成功请求落在：本月 ×2、上月、上上上月（近三月之外）、去年年末
+      // 成功请求落在：本月（用「此刻」，不能写死某一天——写死 2 号时，每月
+      // 1~2 号那个时间点还在未来，按日桶只累加 <= now，本月/本周会算成 0）×2、
+      // 上月、上上上月（近三月之外）、去年年末
+      const thisMonthAt = now.getTime()
       const successes = [
-        at(y, m, 2),
-        at(y, m, 2),
+        thisMonthAt,
+        thisMonthAt,
         at(y, m - 1, 2),
         at(y, m - 2, 2),
         at(y, m - 3, 2),
@@ -3543,7 +3641,7 @@ async function main() {
       for (const timestamp of successes) {
         ts.recordTokens('p/m', { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }, timestamp)
       }
-      ts.recordFailure('p/m', at(y, m, 2))
+      ts.recordFailure('p/m', thisMonthAt)
 
       const range = ts.getRangeStats()
       assert.deepStrictEqual(Object.keys(range).sort(), ['day', 'month', 'quarter', 'week', 'year'])

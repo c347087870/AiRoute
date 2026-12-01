@@ -122,6 +122,57 @@ async function main() {
     }
   })
 
+  await test('Qoder 本机版本：新装目录（Qoder CN）优先于老残留（Qoder）', async () => {
+    // 本机实测：两个 state.ini 都存在，老路径停在 0.4.11，新路径才是真实版本。
+    // 读错顺序会让「本机版本」这个源永远返回旧值，且看起来是「读到了」
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'airoute-qoder-'))
+    const prevLocalAppData = process.env.LOCALAPPDATA
+    const writeIni = (rel, version) => {
+      const file = path.join(dir, rel)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, `[launcher]\ntargetVersion=${version}\n`)
+    }
+    writeIni(path.join('Qoder CN', 'Qoder CN Launcher', 'state.ini'), '0.5.17')
+    writeIni(path.join('Qoder', 'Qoder Launcher', 'state.ini'), '0.4.11')
+    const realFetch = global.fetch
+    global.fetch = async () => { throw new Error('network down') }
+    try {
+      process.env.LOCALAPPDATA = dir
+      const result = await sync.refreshVersions()
+      assert.equal(result.sources.qoderLocal, '0.5.17', '必须读新装目录，不能读老残留')
+      // latest.yml 也失败时，客户端版本回落到本机 launcher 版本（同体系）
+      assert.equal(result.qoder.appVersion, '0.5.17', 'latest.yml 不可用时应回落到本机真实版本')
+    } finally {
+      global.fetch = realFetch
+      if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA
+      else process.env.LOCALAPPDATA = prevLocalAppData
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  await test('refresh({ force })：绕过 24h 缓存闸门（定时器就靠它才真的每天刷）', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'airoute-force-'))
+    const realFetch = global.fetch
+    let calls = 0
+    global.fetch = async () => {
+      calls++
+      return { ok: true, status: 200, text: async () => 'version: 0.5.21' }
+    }
+    try {
+      const sync2 = sync.createVersionSync(dir)
+      await sync2.refresh()
+      const afterFirst = calls
+      assert.ok(afterFirst > 0, '首次 refresh 应真的发请求')
+      await sync2.refresh()
+      assert.equal(calls, afterFirst, '24h 内不带 force 应直接回缓存，不再发请求')
+      await sync2.refresh({ force: true })
+      assert.ok(calls > afterFirst, '带 force 必须真的重刷')
+    } finally {
+      global.fetch = realFetch
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   await test('缓存落盘：成功后写 channel-versions.json，失败时可读回', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'airoute-versions-'))
     try {
