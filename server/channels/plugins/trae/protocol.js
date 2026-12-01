@@ -84,7 +84,7 @@ const LOGIN_OS_VERSION = 'Windows 11 Home China'
 const LOGIN_CHANNEL_NAME = 'common'
 const LOGIN_APP_TYPE = 'stable'
 // 可被 version-sync 覆盖的两个版本号（登录链接 plugin_version 与 x_app_version）
-const LOGIN_FALLBACK = { pluginVersion: '2.3.97430', appVersion: '3.4.9' }
+const LOGIN_FALLBACK = { pluginVersion: '2.3.110868', appVersion: '3.4.28' }
 // 授权码换证：v3 端点（v1 只认 refreshToken 分支，见 provider 的 fallback）
 const EXCHANGE_V3_PATH = '/trae/api/v3/oauth/ExchangeToken'
 
@@ -738,6 +738,45 @@ function readReasoningConfig(entry) {
   }
 }
 
+// display_contact_config 是 JSON 字符串，access.data.identity_list 声明哪些付费身份
+// 能用这个模型（枚举来自客户端 main.js：0=Free 1=Pro 2=ProPlus 3=Ultra 4=Trial 5=Lite
+// 100=Express）。**缺 0 即免费身份被排除** —— 与实测一致：glm-5.4/kimi-k3.1-pro/
+// qwen4-max 是 [5,1,2,3,100]，免费账号请求立刻被上游冷却；flash 系是 [0,5,...] 可用。
+// 没有该字段（deepseek-v4-flash、glm5.1）视为不限制。
+function readAccessRestricted(entry) {
+  let contact
+  try {
+    contact = JSON.parse(entry.display_contact_config ?? entry.DisplayContactConfig ?? '{}')
+  } catch {
+    return undefined
+  }
+  const list = contact?.access?.data?.identity_list ?? contact?.access?.identity_list
+  if (!Array.isArray(list)) return undefined
+  const hasFree = list.includes(0)
+  if (hasFree) return false
+  // 列表为空（连付费身份都不给）按受限处理；非空且缺 0 即需订阅
+  return true
+}
+
+// 限时活动：activity_discount.subKey 有 limited（带 end_at 的限时折扣）/
+// off_peak（错峰时段）/ subsidy（补贴）/ member（会员折扣）四种；折扣后费率
+// consumption_rate === 0 即「限时免费」。display_config.tags 是运营动态下发的
+// 标签（当前只有 "Beta"），留作「限时免费」文案通道一起判。
+function readLimitedFree(entry, displayRecord) {
+  const tags = Array.isArray(displayRecord?.tags) ? displayRecord.tags : []
+  if (tags.some(tag => typeof tag === 'string' && tag.includes('免费'))) return true
+  let contact
+  try {
+    contact = JSON.parse(entry.display_contact_config ?? entry.DisplayContactConfig ?? '{}')
+  } catch {
+    return false
+  }
+  const activity = contact?.activity_discount
+  if (activity?.enable !== true || typeof activity.data !== 'object' || activity.data === null) return false
+  const current = activity.data.current
+  return typeof current === 'object' && current !== null && current.consumption_rate === 0
+}
+
 // 解析 batch_get_detail_param 的一条 config_info_list 条目
 function parseConfigEntry(entry, channel) {
   const id = readString(entry, 'config_name') || readString(entry, 'ConfigName')
@@ -758,6 +797,9 @@ function parseConfigEntry(entry, channel) {
     contextWindow: readContextWindow(entry),
     contextWindowMax: readContextWindowMax(entry),
     maxOutputTokens: readDetailMaxTokens(entry),
+    // 免费身份是否被身份白名单排除（undefined=上游未声明，不做判断）
+    accessRestricted: readAccessRestricted(entry),
+    limitedFree: readLimitedFree(entry, displayRecord),
     reasoning: reasoning === undefined ? undefined : {
       // 与 provider.js 的 reasoningFor 同一判据：只判「配置存在」不够，
       // support_thinking:false 与空 options 都必须视为不声明档位

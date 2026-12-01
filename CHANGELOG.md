@@ -2,6 +2,33 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.3] - 2026-12-01
+
+模型面板标出「需订阅」与「限时免费」：Trae 目录按 `identity_list` 判断哪些模型把免费身份排除在外，WorkBuddy 按 `/v3/config` 的 `modelPromotions` 判断当期免费活动，不再靠积分估猜。另修复客户端版本同步的三处旧问题（Qoder 读错安装目录、定时器实际不重刷、兜底版本号落后十几个版本）。
+
+### 新增
+
+- **Trae 模型「订阅」标记**：目录响应的 `display_contact_config.access.data.identity_list` 是官方模型级身份白名单，值域与客户端枚举 `Free=0 / Pro=1 / ProPlus=2 / Ultra=3 / Trial=4 / Lite=5 / Express=100` 完全对应。`glm-5.4`、`kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`qwen4-max` 的白名单是 `[5,1,2,3,100]`——**没有 Free**，免费账号调用会被上游判异常并冷却；其余 34 个模型含 0。面板与分析接口据此打「订阅」标签（`need_subscription` / `needSubscription`），免费账号不再靠试错发现用不了
+- **WorkBuddy 模型「限免」标记**：国内版 `/v3/config` 的 `data.modelPromotions` 里 `hy4flash-free` 有当期活动（`badge.label="限时免费"`、`discount.factor=0`）。此前 `fetchV3ConfigModels` 直接丢弃这段，面板自然看不到。现在解析促销并按 `schedule`（日期窗 + `daily` 时段窗，东八区）判断**当前是否生效**再打标（`limited_free` / `limitedFree`）。只看 `enabled` 不够——`space-bunny` 的活动 10 月就过期了，`enabled` 仍是 true
+
+### 修复
+
+- **Qoder 本机版本读错目录**：`readQoderLocalVersion` 读的是 `%LOCALAPPDATA%\Qoder\Qoder Launcher\state.ini`（老残留，`targetVersion=0.4.11`），真实安装是 `Qoder CN\Qoder CN Launcher\state.ini`（`0.5.17`）。两个文件并存，所以症状是「能读到值但是假的」——`latest.yml` 拉取失败时会假装本机是 0.4.11。改为双候选、新装优先
+- **版本同步定时器实际不重刷**：`start()` 里 `setInterval(refresh, 24h)` 与 `refresh` 内部的 `lastAt` 闸门错开几秒（`lastAt` 是刷新完成时刻，晚于 `start()`），到点必早退且不更新 `lastAt`，实际变成每 48 小时刷一次。定时器改为 `refresh({ force: true })`
+- **兜底版本号落后**：`3.4.9 / 2.3.97430`（Trae）与 `0.4.11 / 0.5.3`（Qoder）都是几个月前的值。读不到本机 `product.json` 又拉不到官网时，登录链接会带上一个不存在的版本号——这是明显的非官方客户端特征。现升到 `3.4.28 / 2.3.110868` 与 `0.5.21`
+- **月初必红的测试采样点**：`test-workbuddy` 的「状态面板五档口径」用例把采样时间写死在本月 2 号 12:00，每月 1~2 号该时刻在未来、按日桶只累加 `<= now` 的请求，算出 0 而期望 2。改用「当前时刻」取点
+
+### 调整
+
+- **面板标签统一走渠道出口**：插件渠道的 `need_subscription` / `limited_free` 与 WorkBuddy 的 `limited_free` 都从 `publicModelRows` 与 RPC `model.list` 输出，面板 `Channels.vue` 两处（已开启模型 / 全量目录）复用同一对标签样式，不各写一套判据
+
+### 测试
+
+- `test-workbuddy` 288 → **292** 项：`promoScheduleActive` 日期窗 / 跨零点时段窗 / 非上海时区 / 无日程 4 项，`limitedFreeMapOf` 只收 `factor=0` 且在期（过期 `space-bunny`、折价 `glm-5.2`、禁用、非 discount 类型均排除），`fetchV3ConfigModels` 本地 HTTP 端到端打标，`getEnabledModelsWithEfforts` 透传
+- `test-version-sync` 7 → **9** 项：Qoder 新装目录优先于老残留（造两份 `state.ini` 断言取 `0.5.17` 且 `latest.yml` 失败时回落本机真实版本）、`refresh({ force })` 绕过 24h 缓存闸门
+- `test-trae-relay` 断言随兜底版本同步（`plugin_version=2.3.110868`、`x_app_version=3.4.28`）
+- 全部套件通过：`test-workbuddy` 292、`test-update` 46、`test-channels` 11、`test-channel-plugins` 13、`test-channel-auto-tasks` 12、`test-qoder-optimizations` 11、`test-trae-credits` 20、`test-trae-relay` 20、`test-version-sync` 9、`test-auto-strategy` 21、`test-model-health` 15、`test-failure-class` 12、`test-account-health` 14、`test-config-io` 7、`test-token-breakdown` 8、`verify-channels` 8，e2e 冒烟 60/60
+
 ## [2.2.2] - 2026-11-17
 
 签到按官方业务码判定、出站请求补齐官方客户端身份头：WorkBuddy 签到现在读业务码而不是猜文案，上游换个说法不再误报失败；发往第一方域的所有请求补上 `X-Client-Version` / `X-Client-Platform` / `X-Client-Product`，客户端版本号从 5.5.4 对齐到已安装的 5.11.3。Trae 签到补 `req_source` 与官方错误码分类。

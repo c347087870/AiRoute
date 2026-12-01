@@ -990,6 +990,44 @@ async function fetchEnterpriseModels(chatBase, auth, pathName, opts = {}) {
   return out
 }
 
+// 促销日程是否当前生效。schedule 两种形态：
+//   { timezone, validFrom, validUntil } 日期窗（ISO 带 +08:00 偏移，Date 可直接解析）
+//   { timezone, daily: [{ start, end }] } 每日时段窗（"23:00"–"7:50" 可跨零点）
+// 无 schedule 视为长期有效。timezone 取 Asia/Shanghai 按东八区判定，其他时区不判时段
+function promoScheduleActive(schedule, now = new Date()) {
+  if (!schedule || typeof schedule !== 'object') return true
+  if (schedule.validFrom && now < new Date(schedule.validFrom)) return false
+  if (schedule.validUntil && now >= new Date(schedule.validUntil)) return false
+  if (schedule.timezone !== 'Asia/Shanghai' || !Array.isArray(schedule.daily)) return true
+  // 东八区当前时分：en-GB 给 "13:05:xx"，截前 5 位
+  const hm = now.toLocaleTimeString('en-GB', { timeZone: 'Asia/Shanghai', hour12: false }).slice(0, 5)
+  const minutes = t => {
+    const [h, m] = String(t || '').split(':').map(Number)
+    return (h || 0) * 60 + (m || 0)
+  }
+  return schedule.daily.some(w => {
+    const start = minutes(w.start)
+    const end = minutes(w.end)
+    return start <= end ? (minutes(hm) >= start && minutes(hm) < end) : (minutes(hm) >= start || minutes(hm) < end)
+  })
+}
+
+// 把促销目录落成模型 → 限免 的映射（仅 kind=discount 且启用且当期生效的 factor=0）。
+// 深拷贝由调用方在应用时做；同一模型多条促销任一命中即为限免
+function limitedFreeMapOf(promotions, now = new Date()) {
+  const map = new Map()
+  for (const p of Array.isArray(promotions) ? promotions : []) {
+    if (!p || p.enabled !== true || p.kind !== 'discount') continue
+    const factor = Number(p.discount?.factor)
+    if (factor !== 0) continue
+    if (!promoScheduleActive(p.schedule, now)) continue
+    for (const id of Array.isArray(p.modelIds) ? p.modelIds : []) {
+      if (id) map.set(String(id), true)
+    }
+  }
+  return map
+}
+
 // /v3/config 模型目录解析（含试用模型继承与促销信息）
 // opts.__uaOverride：国际版三路 UA 探测时由调用方注入，覆盖默认 UA
 async function fetchV3ConfigModels(chatBase, auth, opts = {}) {
@@ -1024,6 +1062,14 @@ async function fetchV3ConfigModels(chatBase, auth, opts = {}) {
     const base = byID.get(target)
     if (!base) continue
     byID.set(id, { ...base, id, credits: '', tags: [] })
+  }
+
+  // 促销目录（modelPromotions）：factor=0 且当期生效的条目给模型打限免标记。
+  // 折扣/错峰（factor≠0）不在这里体现——限免标签只回答「现在调用不花积分」
+  const limitedFree = limitedFreeMapOf(data.modelPromotions)
+  for (const [id, val] of limitedFree) {
+    const item = byID.get(id)
+    if (item && val) item.limitedFree = true
   }
 
   for (const item of byID.values()) {
@@ -1125,6 +1171,8 @@ module.exports = {
   fetchEnterpriseModels,
   mergeModelList,
   mapModelEntry,
+  limitedFreeMapOf,
+  promoScheduleActive,
   normalizeModelRate,
   formatCST,
   parseTimeValue,

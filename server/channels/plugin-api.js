@@ -27,8 +27,8 @@ function createPluginContext({ dataDir, logger = console, login = createLoginSer
   const FALLBACK_VERSIONS = {
     updatedAt: 0,
     sources: {},
-    trae: { appVersion: '3.4.9', pluginVersion: '2.3.97430' },
-    qoder: { appVersion: '0.4.11' },
+    trae: { appVersion: '3.4.28', pluginVersion: '2.3.110868' },
+    qoder: { appVersion: '0.5.21' },
   }
   return {
     dataDir,

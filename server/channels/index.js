@@ -88,6 +88,8 @@ function createRuntimeFacade(ownedRuntime) {
           ...Array.isArray(model.efforts) && model.efforts.length > 0
             ? { reasoning: { efforts: model.efforts, defaultEffort: model.defaultEffort || '' } }
             : {},
+          // 上游促销限免标记：与插件渠道（need_subscription/limited_free）同一出口
+          ...(model.limitedFree === true ? { limited_free: true } : {}),
         })
       }
     }

@@ -65,13 +65,13 @@ async function main() {
     assert.equal(body.ide_version, protocol.IDE_VERSION)
   })
 
-  await test('登录链接：桌面客户端形态（trae / IDE client / 3.4.9）+ PKCE + 回调不编码', () => {
+  await test('登录链接：桌面客户端形态（trae / IDE client / 3.4.28）+ PKCE + 回调不编码', () => {
     const { verifier, challenge } = protocol.pkcePair()
     const url = protocol.buildLoginUrl('a'.repeat(64), '1234567890123456', 'http://127.0.0.1:41890/authorize', { codeChallenge: challenge })
     assert.ok(url.includes('auth_from=trae'), 'auth_from 必须是 trae（IDE 客户端）')
     assert.ok(url.includes('client_id=ono9krqynydwx5'), 'IDE 的 client_id')
-    assert.ok(url.includes('plugin_version=2.3.97430'))
-    assert.ok(url.includes('x_app_version=3.4.9'))
+    assert.ok(url.includes('plugin_version=2.3.110868'))
+    assert.ok(url.includes('x_app_version=3.4.28'))
     assert.ok(url.includes('x_app_type=stable'))
     assert.ok(url.includes('x_env=&'), 'x_env 是空值但参数要在')
     assert.ok(url.includes('channel_name=common'))

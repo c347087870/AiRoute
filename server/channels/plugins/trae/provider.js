@@ -656,6 +656,11 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       maxContext: model.contextWindow || 200000,
       maxOutput: model.maxOutputTokens,
       vision: model.multimodal === true,
+      // 身份白名单把免费身份(0)排除 = 该模型需要付费订阅身份才能用；
+      // 面板据此打「订阅」标签，免得用户选了个注定被冷却的模型
+      ...(model.accessRestricted === true ? { needSubscription: true } : {}),
+      // 上游限免活动（折扣后费率为 0 / 运营打「免费」标签）
+      ...(model.limitedFree === true ? { limitedFree: true } : {}),
       reasoning: model.reasoning && model.reasoning.efforts.length > 0
         ? { efforts: model.reasoning.efforts, defaultEffort: model.reasoning.defaultEffort }
         : undefined,
