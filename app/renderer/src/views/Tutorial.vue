@@ -1,12 +1,6 @@
 <template>
   <div class="tutorial">
-    <!-- 打赏区域：位于页面开头，居中展示二维码与说明文字 -->
-    <div class="donate">
-      <img class="donate-img" :src="donateImg" alt="微信打赏二维码" />
-      <p class="donate-text">如果 AiRoute 帮到了你，欢迎扫码打赏支持作者</p>
-    </div>
-
-    <!-- 一键接入：收款码下方，最常用的动作 -->
+    <!-- 一键接入：页面开头，最常用的动作 -->
     <div class="quick-start">
       <div class="quick-start-text">
         <h2>大模型一键接入</h2>
@@ -100,7 +94,6 @@
 <script setup>
 import { ref, computed, onMounted, onActivated } from 'vue'
 import { getServerConfig } from '../api.js'
-import donateImg from '../assets/donate.jpg' // 打赏二维码图片，构建时由 Vite 处理为相对路径
 import AppButton from '../components/AppButton.vue'
 
 const serverPort = ref(3000) // 当前服务端口，从服务端配置读取，失败时保持默认 3000
@@ -184,7 +177,7 @@ onActivated(() => {
 <style scoped>
 
 
-/* 一键接入：收款码下方的操作单元，左侧说明、右侧按钮，窄窗口自动换行 */
+/* 一键接入：左侧说明、右侧按钮，窄窗口自动换行 */
 .quick-start {
   display: flex;
   align-items: center;
@@ -232,25 +225,6 @@ onActivated(() => {
     flex-direction: column;
     align-items: stretch;
   }
-}
-
-/* 打赏区域：页面开头居中展示二维码与说明文字 */
-.donate {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  margin-bottom: 32px;
-}
-
-.donate-img {
-  width: 180px;
-  border-radius: var(--radius-md);
-}
-
-.donate-text {
-  margin-top: 8px;
-  font-size: var(--fs-small);
-  color: var(--text-3);
 }
 
 .tutorial-content {
