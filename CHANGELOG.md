@@ -2,6 +2,43 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.5] - 2026-12-04
+
+渠道模型看得清了：用量里能看到 Trae 的积分（从账号余额差出来），模型列表按渠道分组，每个模型标出积分价签、上游协议、订阅与限免，上下文档位和推理档位可以直接在面板切，切的是真的会下发给上游的那一档。
+
+### 新增
+
+- **渠道模型按渠道分组展示**：「模型来源」页的模型列表按 `trae/` `qodercn/` `workbuddy/` 这些 id 前缀分组，组标题写渠道名与数量；模型行只写模型名，不再带「trae · 」前缀（同名模型靠分组区分）
+- **积分价签与实测汇率**：有上游价目表的渠道（Trae、WorkBuddy 两区）显示目录里的 `consumption_rate` 倍率，活动价生效时同时标出原价；Qoder 上游没有任何模型价目表，改用近 30 天「实扣积分 ÷ token」的实测汇率，两种口径在文案上分开写，不混成一个数
+- **上游协议说明**：模型行标出它挂的上游通道（`solo_agent` / `chat_v3` / `builder_v3` 等），鼠标悬停给出中文含义
+- **上下文档位快选**：从上游声明的档位里选（Trae 读 `context_window_tokens` 的 dev / max，WorkBuddy 读 `contextWindow.supportedLengths`，Qoder 声明单档），选中后真的发给上游。Trae 选 max 档会发 `is_max_mode` / `context_window_size` / `prompt_max_tokens` 三件套，已用抓包核对
+- **推理档位快选**：「模型来源」页每个模型一个下拉，选中即写渠道源并持久化，不再需要打开编辑弹窗改整份模型清单
+- **单模型档位接口**：`PUT /api/channels/model-effort` 与 `PUT /api/channels/model-context` 只改渠道源里那一个模型，不走整份 `PUT /api/providers`，避免把脱敏字段回写或覆盖并发改动；越界档位直接 400 并回带可选值
+
+### 修复
+
+- **Trae 缓存与积分字段读错**：Trae 的 `token_usage` 用的是 Anthropic 口径（`cache_read_input_tokens` / `cache_creation_input_tokens`），原来读 OpenAI 的 `prompt_tokens_details.cached_tokens`，永远取到 0。现在两个口径都认。上游本来就不回报逐请求积分与缓存命中，所以日志里 `credits` 仍为空、缓存仍为 0——这是真实值，不是漏接
+- **Trae 的积分改为余额分摊**：积分唯一可靠来源是账号余额差分（`balanceCredits`），现在把渠道级当日积分按 token 占比摊到各模型行，用量页的模型维度能看到估算消耗，各模型合计与账号级余额差一致
+- **Qoder 上下文从不进请求**：`buildAsk` 一直没设 `contextWindow`，`wasm.js` 里那行 `parameters.context_length` 永远不生效。补上并按上游声明档位归一，未声明的档位不发
+- **WorkBuddy 上下文档位写入不生效**：它读的是启用清单（`server-config.json` 的 `workbuddy.enabledModels`）而不是 `models.json`，改档位后要同步启用清单才生效
+- **选中的档位被目录同步覆盖**：`syncChannelProvider` 合并旧配置时原来只保留显示名与推理档位，现在把用户选中的 `maxContext` 一起保留，否则每次刷新都被目录值冲掉
+- **连通性测试测的不是选中的档**：`/api/channels/test` 原来不带 `maxContext`，现在带上渠道源里选中的值
+- **WorkBuddy 积分倍率传不出来**：`normalizeModelRate` 返回的是字符串，`Number.isFinite` 判恒假，WorkBuddy 的价签一直是空。改为先转数字再判
+
+### 调整
+
+- **「模型来源」页排版**：模型行改成单行网格（模型名 + 标签 + 「上下文」「档位」两个带标签的下拉 + 测试 / 切换），下拉不再竖排堆叠把行高撑到两倍
+- **Trae 的推理档位下拉标注不生效**：Trae 上游实测忽略 `reasoning_effort`（各档 reasoning_tokens 无差异、非法值也照常 200），下拉保留但悬停写明「该渠道上游不认档位字段，切了也不生效」
+- **文档与文案跟着渠道现状走**：README、应用内「使用教程」、`channels` 技能文档里「渠道包 / 十家免费账号 / LobsterAI」的表述统一改成现在的五家账号渠道（Trae、Qoder 国内版 / 国际版、WorkBuddy 国内版 / 国际版）；教程页新增「渠道账号」「模型来源」两节与两个常见问题
+
+### 测试
+
+- `test-channels` 11 → **13** 项：上下文档位只收上游声明的档（越界回绝并回带可选值）、连通性测试带上渠道源选中的档位
+- `test-qoder-optimizations` 11 → **13** 项：档位表里声明几档就列几档、上下文窗口进 wire（未声明的档不发 `context_length`）
+- `test-trae-relay` 20 → **21** 项：目录解析带出 `contextOptions`
+- `test-workbuddy` 292 → **293** 项：`contextOptionsOf` 按 `CONTEXT_SAFE_CAP` 钳制
+- 全部套件通过：`test-workbuddy` 293、`test-update` 46、`test-channels` 13、`test-channel-plugins` 13、`test-channel-auto-tasks` 12、`test-qoder-optimizations` 13、`test-trae-credits` 20、`test-trae-relay` 21、`test-version-sync` 9、`test-auto-strategy` 21、`test-model-health` 15、`test-failure-class` 12、`test-account-health` 14、`test-config-io` 7、`test-token-breakdown` 8、`verify-channels` 8，e2e 冒烟 60/60
+
 ## [2.2.4] - 2026-12-01
 
 移除收款码：README 与应用内「使用教程」页不再展示打赏二维码，仓库里的图片文件一并删除。已发布版本的安装包内容不变（git 历史与旧 Release 均保留原样）。

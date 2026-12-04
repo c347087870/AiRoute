@@ -39,7 +39,8 @@ function emptyRecord() {
     since: 0,
     failures: 0,
     // 最近一次成功请求消耗的额度：用来回答「余额还够不够一次请求」。
-    // 渠道包不报每请求消耗（只有 WorkBuddy 报），所以这里可能是 0 = 未知
+    // 只有上游真报逐请求积分时才有值（Qoder 报 credits、WorkBuddy 报 credits），
+    // Trae 不报任何积分字段，所以这里可能是 0 = 未知
     credits: 0,
     updatedAt: 0
   }

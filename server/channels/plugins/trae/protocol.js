@@ -715,6 +715,18 @@ function readContextWindowMax(entry) {
   return max !== undefined && max > 0 ? max : undefined
 }
 
+// 上游声明的全部上下文档位（dev / max），供面板做下拉选项。
+// 只回它真有的值：多数模型只有 dev，瞎补一个 1M 会让用户选到上游不认的档位。
+function readContextOptions(entry) {
+  const dev = readContextWindow(entry)
+  const max = readContextWindowMax(entry)
+  const options = []
+  for (const value of [dev, max]) {
+    if (value !== undefined && value > 0 && !options.includes(value)) options.push(value)
+  }
+  return options
+}
+
 function readDetailMaxTokens(entry, suffix = '') {
   const list = entry.model_detail_list ?? entry.ModelDetailList
   if (!Array.isArray(list) || list.length === 0) return undefined
@@ -777,6 +789,30 @@ function readLimitedFree(entry, displayRecord) {
   return typeof current === 'object' && current !== null && current.consumption_rate === 0
 }
 
+// 积分单价：`display_contact_config.consumption_rate.data.rate` 是每模型的积分倍率，
+// `activity_discount.data.current.consumption_rate` 是当前生效折扣后的倍率
+// （如 deepseek-v4.1-flash 原价 0.12、错峰 0.06）。两个都要，面板既显示现价
+// 也能显示「原价划掉」。上游不报逐请求积分，这个倍率只是价签，不是实际扣费依据。
+function readConsumptionRate(entry) {
+  let contact
+  try {
+    contact = JSON.parse(entry.display_contact_config ?? entry.DisplayContactConfig ?? '{}')
+  } catch {
+    return undefined
+  }
+  const base = Number(contact?.consumption_rate?.data?.rate)
+  const current = Number(contact?.activity_discount?.data?.current?.consumption_rate)
+  const hasCurrent = Number.isFinite(current) && contact?.activity_discount?.enable === true
+  const hasBase = Number.isFinite(base)
+  if (!hasBase && !hasCurrent) return undefined
+  const rate = hasCurrent ? current : base
+  return {
+    rate,
+    // 有折扣时才记原价，否则两者相同没有展示意义
+    ...hasCurrent && hasBase && hasBase !== current ? { baseRate: base } : {},
+  }
+}
+
 // 解析 batch_get_detail_param 的一条 config_info_list 条目
 function parseConfigEntry(entry, channel) {
   const id = readString(entry, 'config_name') || readString(entry, 'ConfigName')
@@ -785,10 +821,14 @@ function parseConfigEntry(entry, channel) {
   const displayRecord = typeof display === 'object' && display !== null ? display : undefined
   const name = displayRecord !== undefined ? (readString(displayRecord, 'display_name') || id) : id
   const reasoning = readReasoningConfig(entry)
+  const rate = readConsumptionRate(entry)
   return {
     id,
     name,
     channel,
+    // 上游把这个模型挂在哪个 function 通道上：既是 wire 契约，
+    // 也是面板要显示的「API 协议类型」（chat_v3 / solo_agent / solo_work_lite …）
+    protocol: channel,
     usage: readString(entry, 'usage') || readString(entry, 'Usage'),
     isCustomModel: displayRecord === undefined ? undefined : readBoolean(displayRecord, 'is_custom_model'),
     isHidden: readBoolean(entry, 'is_invisible_to_user'),
@@ -796,10 +836,14 @@ function parseConfigEntry(entry, channel) {
     multimodal: displayRecord === undefined ? undefined : readBoolean(displayRecord, 'multimodal'),
     contextWindow: readContextWindow(entry),
     contextWindowMax: readContextWindowMax(entry),
+    // 面板上下文档位下拉的来源：上游声明了哪些档就只给哪些档
+    contextOptions: readContextOptions(entry),
     maxOutputTokens: readDetailMaxTokens(entry),
     // 免费身份是否被身份白名单排除（undefined=上游未声明，不做判断）
     accessRestricted: readAccessRestricted(entry),
     limitedFree: readLimitedFree(entry, displayRecord),
+    // 积分倍率（价签）：rate 是当前价，baseRate 只有打折时才有
+    ...rate ?? {},
     reasoning: reasoning === undefined ? undefined : {
       // 与 provider.js 的 reasoningFor 同一判据：只判「配置存在」不够，
       // support_thinking:false 与空 options 都必须视为不声明档位

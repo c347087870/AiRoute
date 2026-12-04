@@ -764,6 +764,51 @@ function getAccountToday(channel, uid) {
   return periods.day
 }
 
+// Trae 这类渠道只报 token、不报逐请求积分，积分只有账号余额的日差分
+// （balanceCredits，见 recordBalanceSnapshot）。模型维度和小时维度没有自己的积分，
+// 就按当天 token 占比把渠道积分摊下来，让用量页每一行都能看到「大概花了多少」。
+// 只做读取层合成、不写回统计文件 —— 余额快照每次刷新都会增量累加，写回会重复计数
+function spreadChannelCredits(entries, buckets, hourly) {
+  const dayOf = key => (hourly ? key.slice(0, 10) : key)
+  const days = [...new Set(buckets.map(bucket => dayOf(bucket.key)))]
+  // 分母：该渠道当天的 token 总量（按天取，小时维度也摊同一份当天积分）
+  const dayTokens = new Map()
+  for (const [key, scope] of Object.entries(statsCache.byEntry)) {
+    const { channel } = parseEntryKey(key)
+    for (const day of days) {
+      const stat = scope.byDay?.[day]
+      if (!stat) continue
+      const tokens = Number(stat.total) || 0
+      if (tokens <= 0) continue
+      const dayKey = `${channel}${ENTRY_SEP}${day}`
+      dayTokens.set(dayKey, (dayTokens.get(dayKey) || 0) + tokens)
+    }
+  }
+
+  const dayCredits = (channel, day) => {
+    const stat = statsCache.byChannel?.[channel]?.byDay?.[day]
+    return stat ? Number(stat.balanceCredits) || 0 : 0
+  }
+
+  for (const entry of entries) {
+    // 上游真的报了逐请求积分就不摊，真实值优先
+    if (entry.totals.credits > 0) continue
+    let credited = 0
+    entry.series.forEach((point, index) => {
+      const day = dayOf(buckets[index].key)
+      const denominator = dayTokens.get(`${entry.channel}${ENTRY_SEP}${day}`) || 0
+      const pool = dayCredits(entry.channel, day)
+      if (denominator <= 0 || pool <= 0 || point.tokens <= 0) {
+        credited += Number(point.credits) || 0
+        return
+      }
+      point.credits = (pool * point.tokens) / denominator
+      credited += point.credits
+    })
+    if (credited > 0) entry.totals.creditsUsed = credited
+  }
+}
+
 // 「渠道-账号-模型」三级明细的序列：用量页的筛选、折线图、明细表都吃这一份。
 // days=1 时按小时出 24 个点（今天 / 昨天要看当天走势），其余按天；没数据补 0，
 // 前端不用自己对齐时间轴
@@ -811,6 +856,7 @@ function getEntryBreakdown(days = 30, dayOffset = 0) {
     })
   }
   entries.sort((a, b) => b.totals.total - a.totals.total)
+  spreadChannelCredits(entries, buckets, hourly)
   return {
     days,
     dayOffset: Math.max(0, dayOffset),

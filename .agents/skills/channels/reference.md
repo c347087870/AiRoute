@@ -7,8 +7,10 @@
 | 端点 | 位置 | 作用 |
 | --- | --- | --- |
 | `GET /api/channels/status` | `router.js` `app.get('/api/channels/status')` | `{state,error,providers,models}`；先 `await rt.ready`（面板首个请求常早于 worker 就绪） |
-| `GET /api/channels/models` | 同上 `models` | `rt.refresh()` 的原始行；**渲染层没有消费者**，调试用 |
+| `GET /api/channels/models` | 同上 `models` | `rt.refresh()` 的原始行（含 `credit_rate` / `protocol` / `context_options` 等只在目录里的字段）；`Providers.vue` 的 `loadChannelMeta()` 消费它，注意读 snake_case。返回前会预热 WorkBuddy 两区目录，否则冷启动档位退化成单档 |
 | `POST /api/channels/refresh` | 同上 `refresh` | 重采集目录 + 写 `models.json`，回模型数 |
+| `PUT /api/channels/model-effort` | 同上 `model-effort` | 正文 `{model,effort}`；只改渠道源里那一个模型的 `reasoningEffort`（不走整份 `PUT /api/providers`，避免回写脱敏字段、覆盖并发改动） |
+| `PUT /api/channels/model-context` | 同上 `model-context` | 正文 `{model,maxContext}`；值必须在该模型 `context_options` 内，越界回 400 并带可选档；WorkBuddy 的源还要同步启用清单（`syncWorkbuddyContext`） |
 | `POST /api/channels/rpc` | 同上 `rpc` | 正文 `{method,payload}`，原样透传；命中 `/^(?:account\|login\|provider\|model\|credits)\./` 时触发目录同步 |
 | `POST /api/channels/test` | 同上 `test` | 正文 `{provider?,model?}`；无 model 时依次试前 3 个候选，失败候选进 `tried` |
 | `POST /api/providers/:name/test` | `router.js` `app.post('/api/providers/:name/test')` | 通用源测试入口，渠道源走 `channelTestCompletion`（前 3 个模型） |
@@ -20,26 +22,26 @@
 包自己注册的 `connection.fetch` 路由）。上游的 `/api/channel-pack/captcha-carrier` 在当前
 宿主里**无人代理**，`captcha.*` 三个方法前端也从未调用。
 
-## 2. RPC 方法表（渠道包契约）
+## 2. RPC 方法表（`owned/runtime.js` 的 `rpc()` switch）
 
-权威来源是产物里的 `handleMethod` switch，用这条命令枚举（换上游版本后重跑，别抄文档）：
+插件不再来自渠道包产物，方法表就是 `server/channels/owned/runtime.js` 的 switch
+（`grep -n "case '" server/channels/owned/runtime.js`）。未列出的方法一律回
+`{ok:false,error:'未支持的方法：…'}`。
 
-```bash
-grep -o 'case "[a-zA-Z]*\.[a-zA-Z]*"' server/channels/business.mjs | sed 's/case //' | sort -u
-```
-
-面板已用（`Channels.vue` 的 `channelsRpc(...)` 调用点）：
+面板已用（`Channels.vue` / `OnboardingGuide.vue` 的 `channelsRpc(...)` 调用点）：
 
 | method | 用途 |
 | --- | --- |
 | `provider.status` | 每家 `{models:{total,disabled}, accounts:{total,enabled}, closed}`，一次拿全 |
-| `account.list` | 账号池；**必须带 `provider`**，包里没有「列全部」 |
-| `model.list` | 目录 + `disabled` / `dead` 标记 |
+| `plugin.list` | 插件清单：装了什么、开没开、哪家没起来 |
+| `account.list` | 账号池；**必须带 `provider`**，没有「列全部」 |
+| `model.list` | 目录 + `disabled` / `dead` / `needSubscription` / `limitedFree` / `creditRate` / `protocol` / `contextOptions` / `efforts` |
+| `model.setEnabled` / `model.setDisabledMany` / `model.clearDead` | 单模型开关 / 批量黑名单 / 复活失效模型 |
 | `account.create` / `login.poll` | 发起登录（回 `accountId` + `loginUrl`）与轮询 |
-| `account.update` / `account.delete` / `account.test` | 启停 / 删号 / 单账号连通性 |
-| `provider.setEnabled` | 渠道级开关（关 = 关全部模型 + 停全部账号） |
-| `onboarding.status` / `onboarding.claim` | 新手任务，只有 `loomy` / `raccoon` |
-| `credits.claimAll` / `credits.balances` | 逐账号领积分 / 余额（`gemini` 无签到端点） |
+| `account.update` / `account.delete` / `account.test` / `account.refresh` | 启停 / 删号 / 单账号连通性 / 重拉凭据 |
+| `account.checkin` / `account.balance` / `account.checkLogin` | 单账号签到 / 余额 / 登录态校验 |
+| `credits.claimAll` / `credits.balances` | 逐账号领积分 / 余额 |
+| `onboarding.status` / `onboarding.claim` | 新手任务（由插件 `onboarding` 能力决定支不支持） |
 | `model.setDisabledMany` / `model.clearDead` | 批量黑名单 / 复活失效模型 |
 
 包里还有、AiRoute 面板未接的：`account.{refresh,reorder,reset,resetAll,retest,retestAll}`、
@@ -61,8 +63,8 @@ grep -o 'case "[a-zA-Z]*\.[a-zA-Z]*"' server/channels/business.mjs | sed 's/case
 ## 3. 目录行：字段从哪来、在哪丢
 
 ```
-渠道包 provider.listModels → collectGatewayModels / collectGatewayEffortViews / toOpenAiModels
-  → worker.mjs 的 models()：补 channel(=owned_by) / vision / context_window / max_tokens
+插件 provider.listModels → owned/runtime.js buildRows（补 context_window / max_tokens / vision /
+  is_free / need_subscription / limited_free / credit_rate / protocol / context_options / reasoning）
   → router.js 的 syncChannelProvider(rows)：只留 id / displayName / maxContext / maxOutput
   → models.sanitizeModels：白名单 id/displayName/maxContext/maxOutput/reasoningEffort
   → models.json 的 channels.models
@@ -70,10 +72,13 @@ grep -o 'case "[a-zA-Z]*\.[a-zA-Z]*"' server/channels/business.mjs | sed 's/case
 
 含义与影响：
 
-- `vision` / `channel` / `reasoning` **只活在 `/api/channels/models` 的原始行里**，不进配置；
+- `vision` / `channel` / `reasoning` / `credit_rate` / `credit_rate_base` / `protocol` /
+  `context_options` **只活在 `/api/channels/models` 的原始行里**，不进配置；
   想让面板之外的层也用上能力信息，必须同时改上面两处白名单，否则静默丢失。
-- `syncChannelProvider` 保留用户手改的 `displayName` 与 `reasoningEffort`，上下文/输出上限
-  以目录为准；旧默认展示名（`账号渠道`、`账号渠道（10 家）`）会被升级成
+  面板侧消费方是 `Providers.vue` 的 `loadChannelMeta()`（注意它读的是 snake_case）。
+- `syncChannelProvider` 保留用户手改的 `displayName`、`reasoningEffort`，以及**用户选中的
+  `maxContext`**（只在它仍属于该模型的 `context_options` 时保留，否则回落目录值）；
+  旧默认展示名（`账号渠道`、`账号渠道（10 家）`）会被升级成
   `CHANNEL_PROVIDER_NAME`，用户改过的保留。
 - 目录为空且此前没有这个源 → 直接 return（不建空源）；用户把该源改成非 `channel` 类型 →
   不覆盖（视为显式选择）。
@@ -148,22 +153,24 @@ grep -o 'case "[a-zA-Z]*\.[a-zA-Z]*"' server/channels/business.mjs | sed 's/case
 `TEST_BACKOFF_MS`）。卡顺序与测试结论只存 localStorage（`airoute.channels-card-order`、
 `airoute.channels-model-tests`），不进 `state.json`。
 
-WorkBuddy 在渠道页里与十家并列，但账号/积分/启用清单走 `/api/workbuddy/*`：渠道里那两个
+WorkBuddy 在渠道页里与 Trae / Qoder 并列，但账号/积分/启用清单走 `/api/workbuddy/*`：渠道里那两个
 provider 只提供目录，`model.list` 对它们会回 `provider-unsupported`。
 
-## 8. `scripts/test-channels.js` 覆盖的 11 项
+## 8. `scripts/test-channels.js` 覆盖的 13 项
 
-1. 渠道运行时状态可读（`/api/channels/status` → `ready` + providers）
-2. 渠道模型出现在 `/v1/models`（**`gemini/…` 不带 `channels/` 前缀**）
+1. Qoder HTTP 排队错误可解析，并保留服务端等待时间
+2. 渠道运行时状态可读（`/api/channels/status` → `ready` + providers）
 3. 非流式：正文、思考、工具调用、用量都转对（`prompt=未命中10+缓存2=12`、`total=max(上游15, 17)=17`）
 4. 流式：逐帧增量 + 收尾 `[DONE]`（增量 arguments 拼起来 == 整份参数）
 5. Anthropic 客户端：请求转成 OpenAI、回程转回 message（`stop_reason: tool_use`）
 6. 渠道 RPC 透传（方法表不在本层重抄）
-7. Provider 连通性测试走渠道包
+7. Provider 连通性测试走渠道插件
 8. 连通性测试：首个模型调不通时自动换下一个（`tried` 记录失败候选）
 9. 按渠道测试：只在指定渠道的模型里挑候选（`tried` 为空 = 没试别家）
-10. 运行时没有的模型：透出 404（`渠道未提供模型`）而不是 500
-11. 流式断流：补错误帧 + `[DONE]`，不换源也不崩
+10. 连通性测试带上渠道源里选定的上下文档位
+11. 上下文档位：只收上游声明的档，越界值带可选档回绝
+12. 运行时没有的模型：透出 404（`渠道未提供模型`）而不是 500
+13. 流式断流：补错误帧 + `[DONE]`，不换源也不崩
 
 写法可复用：`require server/router.js` **之前**把 `server/channels` 的 `getRuntime/init/rpc`
 换成假运行时，之后照常打 HTTP。所以它离线、无需账号，验证的是 AiRoute 这一层；

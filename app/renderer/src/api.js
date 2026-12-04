@@ -531,6 +531,23 @@ export async function channelsTest(payload = {}, signal) {
   }
 }
 
+// 渠道实时目录（含积分价/协议/档位/限免/订阅等元数据）：
+// GET /api/channels/models 返回 { ok, models: [...] }，前端按 id 合并进 Provider 的模型行
+export function channelModels() {
+  return api.get('/api/channels/models').then(r => r.data)
+}
+
+// 只改渠道源里单个模型的推理档位，不整份回写 Provider（避免冲掉 apiKey 等脱敏字段）
+export function setChannelModelEffort(model, effort) {
+  return api.put('/api/channels/model-effort', { model, effort }).then(r => r.data)
+}
+
+// 只改渠道源里单个模型的上下文档位。档位只能取目录声明的值（服务端会校验），
+// 传 null 表示清空、回落目录默认值
+export function setChannelModelContext(model, maxContext) {
+  return api.put('/api/channels/model-context', { model, maxContext }).then(r => r.data)
+}
+
 // ==================== 模型失活 ====================
 
 // 失活台账（含原因与连续失败次数）；界面据此在模型上打「失活」标

@@ -32,6 +32,7 @@ description: 用于 AiRoute 的「账号渠道」模块（server/channels/：TRA
   ├ /v1/{chat/completions,messages,responses}  → handleChannelRequest → rt.complete
   ├ /v1/messages/count_tokens                  → 同上（max_tokens:8 试探）
   ├ /api/channels/{status,models,refresh,test}  → 运行时状态 / 目录 / 连通性
+  ├ /api/channels/{model-effort,model-context} → 单模型推理档位 / 上下文档位（PUT，只改渠道源）
   ├ /api/channels/plugins                      → 插件列表 / 装 / 卸 / 启停（会重建运行时）
   └ /api/channels/rpc                          → channels.rpc → owned/runtime.js 的 rpc()
 

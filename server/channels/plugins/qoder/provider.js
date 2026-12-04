@@ -647,6 +647,11 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
         name: model.name,
         displayName: model.name,
         maxContext: model.contextWindow || 200000,
+        // 上下文档位：表里给多个就列多个（目前官方切档接口没开放，一律单档）。
+        // 面板据此把「手填数字」换成只能选声明值。
+        contextOptions: Array.isArray(model.contextWindows) && model.contextWindows.length > 0
+          ? model.contextWindows.slice()
+          : [model.contextWindow || 200000],
         maxOutput: learned,
         vision: model.supportsImage === true,
         isFree: model.isFree === true,
@@ -712,8 +717,24 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
     return meta?.defaultEffort || efforts[0]
   }
 
+  // 上下文档位归一：只认模型自己声明过的窗口（目录表里的 contextWindows，
+  // 没声明就只认默认档 contextWindow）。客户端口径见 qoder 0.6.1 的
+  // `nc(e,i)`：不在档位里就回落默认档 —— 这里回落到「不传」，
+  // 让上游按自己的默认档处理，避免发一个它不认的窗口被直接拒。
+  function normalizeContextWindow(raw, meta) {
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value <= 0) return undefined
+    const declared = Array.isArray(meta?.contextWindows) && meta.contextWindows.length > 0
+      ? meta.contextWindows
+      : meta?.contextWindow > 0
+        ? [meta.contextWindow]
+        : []
+    if (declared.length === 0) return undefined
+    return declared.includes(value) ? value : undefined
+  }
+
   // 本次请求的 ask（加密前的明文参数）。抽出来是为了「重试要重签」时能重算。
-  function buildAsk(provider, bare, openAi, meta, sessionKey) {
+  function buildAsk(provider, bare, openAi, meta, sessionKey, maxContext) {
     const messages = Array.isArray(openAi.messages) ? openAi.messages : []
     const systemMessage = messages.find(message => message.role === 'system' || message.role === 'developer')
     const lastUser = [...messages].reverse().find(message => message.role === 'user')
@@ -724,6 +745,10 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
     const effort = normalizeEffort(openAi.reasoning_effort, meta)
     const { tools, dropped } = buildTools(openAi.tools)
     if (dropped > 0) logger.warn?.(`[qoder] 丢弃了 ${dropped} 个形状不认识的工具定义`)
+
+    // 上下文窗口：只用「模型自己声明过的档位」。官方 ask 的 contextWindow 会落到
+    // wasm 的 parameters.context_length；不给就不发（上游按默认档处理）。
+    const contextWindow = normalizeContextWindow(maxContext, meta)
 
     // 输出上限：客户端给的值先按「学到的上限」夹一次；没客户端值就不下发
     const rawMax = typeof openAi.max_tokens === 'number' ? openAi.max_tokens
@@ -744,6 +769,7 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
       tools,
       ...maxTokens === undefined ? {} : { maxTokens },
       ...effort ? { reasoningEffort: effort } : {},
+      ...contextWindow === undefined ? {} : { contextWindow },
       ...meta ? { isVl: meta.supportsImage === true, displayName: meta.name, maxInputTokens: meta.maxInputTokens || meta.contextWindow } : {},
       ...sessionKey ? { sessionId: sessionIdFor(sessionKey) } : {},
       // business 必填：缺了服务端会把请求路由到故障节点
@@ -751,7 +777,7 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
     }
   }
 
-  async function complete({ provider, model, openAi }, onChunk, signal) {
+  async function complete({ provider, model, openAi, maxContext }, onChunk, signal) {
     const product = protocol.PRODUCTS[provider]
     if (!product) throw httpError(`未知的 Qoder 渠道：${provider}`, 404)
     // 客户端可能填展示名（Qwen3.8-Max）或历史别名：上游只认目录 key
@@ -773,7 +799,7 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
       throw httpError(`${product.displayName} 的账号都在 ${bare} 上受限`, 429, { retryAfterMs: cfg(provider).cooldownMs || 60000 })
     }
 
-    const ask = buildAsk(provider, bare, openAi, meta, sessionKey)
+    const ask = buildAsk(provider, bare, openAi, meta, sessionKey, maxContext)
     const bodyBytes = Buffer.byteLength(JSON.stringify(ask.history || [])) + Buffer.byteLength(ask.userText || '')
     if (bodyBytes > MAX_BODY_BYTES) {
       // 超限的请求上游会直接 RST，本地先拒还能给出可读原因，也不去冷却账号

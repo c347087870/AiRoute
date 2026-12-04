@@ -661,10 +661,30 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       ...(model.accessRestricted === true ? { needSubscription: true } : {}),
       // 上游限免活动（折扣后费率为 0 / 运营打「免费」标签）
       ...(model.limitedFree === true ? { limitedFree: true } : {}),
+      // 积分价签（consumption_rate 倍率）：上游不报逐请求积分，这里只给相对价格
+      ...(Number.isFinite(model.rate) ? { creditRate: model.rate } : {}),
+      ...(Number.isFinite(model.baseRate) ? { creditRateBase: model.baseRate } : {}),
+      // 该模型在上游走的 function 通道，即面板要显示的「API 协议类型」
+      ...(model.protocol ? { protocol: model.protocol } : {}),
+      // 上游声明的上下文档位（dev / max），面板下拉只列这些值
+      ...(model.contextOptions?.length ? { contextOptions: model.contextOptions } : {}),
       reasoning: model.reasoning && model.reasoning.efforts.length > 0
         ? { efforts: model.reasoning.efforts, defaultEffort: model.reasoning.defaultEffort }
         : undefined,
     }))
+  }
+
+  // 订阅模型在 solo_agent 通道上被上游按 plan 拒（error code 1005 / extra.plan），
+  // 这一步的耗时不带 token_usage，所以 credits 只能取上游真报的字段。
+  //
+  // ⚠️ 实测（2026-12）：Trae 的 token_usage 事件里**没有任何积分字段**（credit /
+  // price / fee / billing / amount 全为 0 命中，chat 响应头也没有），逐请求积分
+  // 只能靠余额差分（token-stats 的 balanceCredits）在账号级按日拿到。曾按
+  // token×系数折算，但生产流量是十万级重复前缀、上游按缓存命中计费，
+  // 折算值比真实扣费高一两个数量级，宁可留空也不报错数。
+  function traeCredits(_input, _output, usage) {
+    const credits = Number(usage.credit ?? usage.credits)
+    return Number.isFinite(credits) ? credits : undefined
   }
 
   // ── 请求体转换（OpenAI → SOLO）──
@@ -677,10 +697,17 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     const channel = channelOf.get(model) || protocol.DEFAULT_FUNCTION
     const now = cfg()
     const entry = catalog.models.find(item => item.id === model)
-    // Max 模式：只有目录声明了「max 档 > dev 档」的模型才带这一组字段，
-    // 否则多余的 is_max_mode 会被上游当成越权档位
-    const maxMode = now.maxMode && entry?.contextWindowMax && entry.contextWindowMax > (entry.contextWindow || 0)
-      ? { maxContext: entry.contextWindowMax, outputMax: entry.maxOutputTokens }
+    // 上下文档位：模型配置里选过档位就以它为准（面板下拉只列目录声明的 dev/max），
+    // 没选就退回归属的全局 Max 模式开关。
+    // 上游只有「默认档」与「Max 档」两态：只要选的值超过 dev 档就带上 Max 三件套，
+    // 选 dev 档则不传 —— 多余的 is_max_mode 会被上游当成越权档位。
+    const devContext = entry?.contextWindow || 0
+    const maxContext = Number(identity.maxContext) > 0
+      ? Number(identity.maxContext)
+      : (now.maxMode && entry?.contextWindowMax ? entry.contextWindowMax : 0)
+    const useMaxMode = maxContext > 0 && maxContext > devContext
+    const maxMode = useMaxMode
+      ? { maxContext, outputMax: entry?.maxOutputTokens }
       : undefined
     const solo = protocol.transformToSolo(body, channel, { ...identity, maxMode })
     // 形态清洗：身份句/键值剥离（默认开，可在渠道设置里关掉）
@@ -809,29 +836,34 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       })
     }
     if (usage) {
-      // Trae 的用量口径：prompt_tokens / completion_tokens，缓存命中在 prompt_tokens_details
-      const credits = Number(usage.credit ?? usage.credits)
+      const input = usage.prompt_tokens ?? usage.input_tokens ?? 0
+      const output = usage.completion_tokens ?? usage.output_tokens ?? 0
+      // 缓存口径是 Anthropic 那套（cache_read_input_tokens / cache_creation_input_tokens），
+      // 抄 OpenAI 的 prompt_tokens_details.cached_tokens 只会永远读到 0。
+      // 旧字段名留作兜底，免得上游哪天换回去时这里静默归零
+      const cacheRead = usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0
+      const cacheWrite = usage.cache_creation_input_tokens ?? usage.cache_write_tokens ?? 0
+      const credits = traeCredits(input, output, usage)
       usageStat = {
-        input: usage.prompt_tokens ?? usage.input_tokens ?? 0,
-        output: usage.completion_tokens ?? usage.output_tokens ?? 0,
-        cacheRead: usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0,
-        cacheWrite: 0,
-        ...Number.isFinite(credits) ? { credits } : {},
+        input,
+        output,
+        cacheRead,
+        cacheWrite,
+        ...credits === undefined ? {} : { credits },
         ...(servedUid ? { uid: servedUid } : {}),
       }
       onChunk({
         type: 'usage',
         usage: {
-          inputTokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
-          outputTokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
-          cacheReadTokens: usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0,
-          cacheWriteTokens: 0,
+          inputTokens: input,
+          outputTokens: output,
+          cacheReadTokens: cacheRead,
+          cacheWriteTokens: cacheWrite,
           totalTokens: usage.total_tokens,
-          reasoningTokens: usage.completion_tokens_details?.reasoning_tokens,
+          reasoningTokens: usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens,
           // 记账归因：面板的「今日 token」按账号累计（同 WorkBuddy 的 tokenUsageToday）
           ...(servedUid ? { uid: servedUid } : {}),
-          // 上游这次真实扣的积分（字段名是单数 credit，实测 0.01 这类小数）
-          ...Number.isFinite(credits) ? { credits } : {},
+          ...credits === undefined ? {} : { credits },
         },
       })
     }
@@ -850,7 +882,7 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
 
   // ── 补全 ──
 
-  async function complete({ model, openAi }, onChunk, signal) {
+  async function complete({ model, openAi, maxContext }, onChunk, signal) {
     // 模型名可能带 `__dev` 之类的后缀，目录里存的是干净名
     const bare = String(model || '').replace(/^trae\//, '')
     const now = cfg()
@@ -889,6 +921,8 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
           machineId: credential.machine_id || credential.machineId,
           // 粘性键就是上游 conversation_id 时直接复用，多轮上下文才真的连得上
           conversationId: stickyKey.startsWith('c:') ? stickyKey.slice(2) : undefined,
+          // 面板选的上下文档位：超过 dev 档才带 Max 三件套（buildBody 里判定）
+          maxContext,
         })
 
         let attempt = 0

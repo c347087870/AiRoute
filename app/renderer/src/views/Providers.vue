@@ -70,7 +70,7 @@
             <template v-if="provider.type === 'channel'">
               <span class="meta-item">
                 <span class="meta-label">来源</span>
-                <span class="meta-value">渠道包（10 家免费账号 + WorkBuddy 国内版 / 国际版）</span>
+                <span class="meta-value">账号渠道（Trae / Qoder 国内版 / Qoder 国际版 / WorkBuddy 国内版 / WorkBuddy 国际版）</span>
               </span>
               <span class="meta-item">
                 <span class="meta-label">账号</span>
@@ -95,69 +95,120 @@
 
           <div class="row-models">
             <template v-if="provider.models?.length">
-              <span
-                v-for="model in visibleModels(provider, name)"
-                :key="model.id"
-                class="model-chip"
-                :class="{ current: currentModel === `${name}/${model.id}`, offline: !!healthOf(name, model)?.offline }"
-                :title="`${model.id}｜上下文 ${formatLimit(model.maxContext)}｜输出 ${formatLimit(model.maxOutput)}`"
-              >
-                <span class="chip-name">{{ modelLabel(provider, model) }}</span>
-                <span class="chip-meta">
-                  {{ formatLimit(model.maxContext) }} / {{ formatLimit(model.maxOutput) }}
-                </span>
-                <!-- 测试结果固定在状态列：有没有结果、有没有失活都占同一格宽度，
-                     右边的「测 / 切换」才不会随内容左右跳 -->
-                <span class="chip-state">
-                  <span
-                    v-if="modelTestOf(name, model.id)"
-                    class="ch-dot"
-                    :class="modelTestOf(name, model.id).ok ? 'ok' : 'bad'"
-                  ></span>
-                  <span
-                    v-if="modelTestOf(name, model.id)?.ok"
-                    class="chip-latency"
-                    :title="testResultText(name, modelTestOf(name, model.id))"
-                  >{{ formatMs(responseMsOf(modelTestOf(name, model.id))) }}</span>
-                  <span
-                    v-else-if="modelTestOf(name, model.id)"
-                    class="chip-latency chip-latency-fail"
-                    :title="testResultText(name, modelTestOf(name, model.id))"
-                  >失败</span>
-                  <!-- 失活：网关不再把请求派给它；点标签恢复（不动配置） -->
-                  <span
-                    v-if="healthOf(name, model)?.offline"
-                    class="chip-offline"
-                    :title="`已失活：${healthOf(name, model).detail || healthOf(name, model).reason || '原因未知'}；点击恢复`"
-                    @click.stop="reviveHealth(name, model)"
-                  >失活</span>
-                </span>
-                <!-- 单模型测试：只打这一个模型，不跑整个源。
-                     整源的「测试全部」在行操作区，两者不抢同一个入口 -->
+              <!-- 渠道源按上游渠道分组（trae / qodercn / workbuddy…）：分组标签已经说明
+                   是哪一家，chip 上就只留模型自己的名字，不再重复「trae ·」前缀 -->
+              <template v-for="entry in modelEntries(name, provider)" :key="entry.key">
+                <div v-if="entry.group" class="chip-group-head">
+                  <span class="chip-group-name">{{ entry.group.label }}</span>
+                  <span class="chip-group-count">{{ entry.group.models.length }} 个</span>
+                </div>
                 <button
-                  class="chip-test"
-                  :class="{ testing: isModelTesting(name, model.id) }"
-                  :disabled="!!testingName && !isModelTesting(name, model.id)"
-                  :title="isModelTesting(name, model.id) ? '停止这个模型的测试' : `只测 ${model.id} 这一个模型`"
-                  @click.stop="isModelTesting(name, model.id) ? stopTest() : runSingleTest(name, model.id)"
+                  v-else-if="entry.more"
+                  class="chip-more"
+                  @click="toggleExpand(entry.more.key)"
                 >
-                  {{ isModelTesting(name, model.id) ? '停止' : '测' }}
+                  {{ expanded.has(entry.more.key) ? '收起' : `+${entry.more.models.length - MODEL_COLLAPSE_LIMIT}` }}
                 </button>
-                <button
-                  class="chip-use"
-                  :class="{ 'is-current': currentModel === `${name}/${model.id}` }"
-                  @click="useModelRef(`${name}/${model.id}`)"
+                <span
+                  v-else
+                  class="model-chip"
+                  :class="{ current: currentModel === `${name}/${entry.model.id}`, offline: !!healthOf(name, entry.model)?.offline }"
+                  :title="chipTitle(name, provider, entry.model)"
                 >
-                  {{ currentModel === `${name}/${model.id}` ? '使用中' : '切换' }}
-                </button>
-              </span>
-              <button
-                v-if="(provider.models?.length || 0) > MODEL_COLLAPSE_LIMIT"
-                class="chip-more"
-                @click="toggleExpand(name)"
-              >
-                {{ expanded.has(name) ? '收起' : `+${provider.models.length - MODEL_COLLAPSE_LIMIT}` }}
-              </button>
+                  <span class="chip-name">
+                    {{ baseModelName(provider, entry.model) }}
+                    <!-- 渠道模型的轻量标签：积分价 / 协议 / 需订阅 / 限免（详情另见 title） -->
+                    <template v-if="provider.type === 'channel' && metaOf(entry.model)">
+                      <span v-if="creditRateText(entry.model)" class="chip-tag chip-tag-rate" :title="creditRateTitle()">{{ creditRateText(entry.model) }}</span>
+                      <span v-else-if="measuredRateText(entry.model)" class="chip-tag chip-tag-rate" :title="measuredRateTitle(entry.model)">{{ measuredRateText(entry.model) }}</span>
+                      <span v-if="metaOf(entry.model).protocol" class="chip-tag chip-tag-proto" :title="protocolTitle(metaOf(entry.model).protocol)">{{ metaOf(entry.model).protocol }}</span>
+                      <span v-if="metaOf(entry.model).needSubscription" class="chip-tag chip-tag-sub" title="需要订阅账号：免费身份调用会被上游拒（11140/1005），还会把这个账号打进冷却">订阅</span>
+                      <span v-if="metaOf(entry.model).limitedFree" class="chip-tag chip-tag-free" title="限时免费：上游促销活动期内的免费额度">限免</span>
+                    </template>
+                  </span>
+                  <span class="chip-meta">
+                    <!-- 渠道模型：上下文档位下拉（只列上游声明的档）；通用源仍显示两个上限 -->
+                    <span
+                      v-if="provider.type === 'channel' && contextOptionsOf(entry.model).length > 1"
+                      class="chip-field"
+                      :title="`上下文窗口：${entry.model.maxContext ? formatLimit(entry.model.maxContext) : '目录默认'}`"
+                    >
+                      <span class="chip-field-label">上下文</span>
+                      <select
+                        class="chip-effort chip-context"
+                        :value="contextSelectValue(entry.model, contextOptionsOf(entry.model))"
+                        @click.stop
+                        @change="onChipContext(name, entry.model, $event.target.value)"
+                      >
+                        <option value="">默认 {{ formatLimit(metaOf(entry.model)?.contextOptions?.[0]) }}</option>
+                        <option v-for="c in contextOptionsOf(entry.model)" :key="c" :value="c">{{ formatLimit(c) }}</option>
+                      </select>
+                    </span>
+                    <span v-else class="chip-limits">{{ formatLimit(entry.model.maxContext) }} / {{ formatLimit(entry.model.maxOutput) }}</span>
+                    <!-- 渠道模型档位快切：只改单个模型的档位，不整份提交 Provider -->
+                    <span
+                      v-if="provider.type === 'channel' && metaOf(entry.model)?.efforts?.length"
+                      class="chip-field"
+                      :title="`推理档位${effortText(entry.model) ? `：${effortText(entry.model)}` : '（默认）'}${effortsIgnored(entry.model) ? '；该渠道上游不认这个字段，切了也不生效' : ''}`"
+                    >
+                      <span class="chip-field-label">档位</span>
+                      <select
+                        class="chip-effort"
+                        :value="effortSelectValue(entry.model, metaOf(entry.model).efforts)"
+                        @click.stop
+                        @change="onChipEffort(name, entry.model, $event.target.value)"
+                      >
+                        <option value="">默认档</option>
+                        <option v-for="e in metaOf(entry.model).efforts" :key="e" :value="e">{{ e }}</option>
+                      </select>
+                    </span>
+                  </span>
+                  <!-- 测试结果固定在状态列：有没有结果、有没有失活都占同一格宽度，
+                       右边的「测 / 切换」才不会随内容左右跳 -->
+                  <span class="chip-state">
+                    <span
+                      v-if="modelTestOf(name, entry.model.id)"
+                      class="ch-dot"
+                      :class="modelTestOf(name, entry.model.id).ok ? 'ok' : 'bad'"
+                    ></span>
+                    <span
+                      v-if="modelTestOf(name, entry.model.id)?.ok"
+                      class="chip-latency"
+                      :title="testResultText(name, modelTestOf(name, entry.model.id))"
+                    >{{ formatMs(responseMsOf(modelTestOf(name, entry.model.id))) }}</span>
+                    <span
+                      v-else-if="modelTestOf(name, entry.model.id)"
+                      class="chip-latency chip-latency-fail"
+                      :title="testResultText(name, modelTestOf(name, entry.model.id))"
+                    >失败</span>
+                    <!-- 失活：网关不再把请求派给它；点标签恢复（不动配置） -->
+                    <span
+                      v-if="healthOf(name, entry.model)?.offline"
+                      class="chip-offline"
+                      :title="`已失活：${healthOf(name, entry.model).detail || healthOf(name, entry.model).reason || '原因未知'}；点击恢复`"
+                      @click.stop="reviveHealth(name, entry.model)"
+                    >失活</span>
+                  </span>
+                  <!-- 单模型测试：只打这一个模型，不跑整个源。
+                       整源的「测试全部」在行操作区，两者不抢同一个入口 -->
+                  <button
+                    class="chip-test"
+                    :class="{ testing: isModelTesting(name, entry.model.id) }"
+                    :disabled="!!testingName && !isModelTesting(name, entry.model.id)"
+                    :title="isModelTesting(name, entry.model.id) ? '停止这个模型的测试' : `只测 ${entry.model.id} 这一个模型`"
+                    @click.stop="isModelTesting(name, entry.model.id) ? stopTest() : runSingleTest(name, entry.model.id)"
+                  >
+                    {{ isModelTesting(name, entry.model.id) ? '停止' : '测' }}
+                  </button>
+                  <button
+                    class="chip-use"
+                    :class="{ 'is-current': currentModel === `${name}/${entry.model.id}` }"
+                    @click="useModelRef(`${name}/${entry.model.id}`)"
+                  >
+                    {{ currentModel === `${name}/${entry.model.id}` ? '使用中' : '切换' }}
+                  </button>
+                </span>
+              </template>
             </template>
             <span v-else class="model-empty">未配置模型</span>
           </div>
@@ -189,7 +240,7 @@
           </label>
           <!-- 类型由新增入口决定，编辑时只读展示 -->
           <div v-if="editingName" class="form-type-line">
-            类型：{{ form.type === 'channel' ? '账号渠道（渠道包）' : '通用端点（OpenAI / Anthropic）' }}
+            类型：{{ form.type === 'channel' ? '账号渠道' : '通用端点（OpenAI / Anthropic）' }}
           </div>
 
           <template v-if="form.type !== 'channel'">
@@ -225,9 +276,10 @@
             </div>
             <div class="model-editor-hint">
               <template v-if="form.type === 'channel'">
-                渠道模型的清单由渠道包维护（登录/退出账号、账号池改启用清单后自动同步）。
-                这里改<strong>显示名</strong>与<strong>推理档位</strong>会在下次同步时保留；
-                模型 ID 与上下文/输出上限以目录为准，改了会被刷新覆盖。
+                渠道模型的清单按各渠道上游目录自动同步（登录/退出账号、账号池改启用清单后立即跟上）。
+                这里改<strong>显示名</strong>、<strong>推理档位</strong>与<strong>上下文档位</strong>会在下次同步时保留；
+                上下文档位只能从上游声明的档里选（没有档位的模型不给选）。
+                模型 ID 与输出上限以目录为准，改了会被刷新覆盖。
               </template>
               <template v-else>
                 第一个模型为默认模型。最大上下文与最大输出不填即为空，填写后会在请求未指定 max_tokens 时自动注入。
@@ -245,7 +297,17 @@
               <div class="model-edit-line">
                 <div class="limit-field">
                   <span class="limit-label">最大上下文</span>
-                  <input v-model="model.maxContext" type="number" min="1" placeholder="留空" />
+                  <!-- 渠道模型的档位由上游声明，只能从里面挑；通用源才允许手填数字 -->
+                  <select
+                    v-if="form.type === 'channel' && contextOptionsOf(model).length"
+                    class="effort-select-sm"
+                    :value="contextSelectValue(model, contextOptionsOf(model))"
+                    @change="onContextSelect(model, $event.target.value)"
+                  >
+                    <option value="">目录默认</option>
+                    <option v-for="c in contextOptionsOf(model)" :key="c" :value="c">{{ formatNumber(c) }}</option>
+                  </select>
+                  <input v-else v-model="model.maxContext" type="number" min="1" placeholder="留空" />
                 </div>
                 <div class="limit-field">
                   <span class="limit-label">最大输出</span>
@@ -345,10 +407,13 @@ import {
   fetchProviderModels,
   getModelHealth,
   getModelEfforts,
-  reviveModel
+  reviveModel,
+  channelModels,
+  setChannelModelEffort,
+  setChannelModelContext,
+  getTokenBreakdown
 } from '../api.js'
 import { formatNumber } from '../utils/format.js'
-import { modelLabel } from '../utils/models.js'
 
 import AppButton from '../components/AppButton.vue'
 const route = useRoute()
@@ -427,6 +492,12 @@ const EFFORT_PRESETS = ['low', 'high', 'max', 'xhigh']
 // 由服务端从已采集的渠道目录里给出，面板只读不推断 —— 档位是模型能力，写死一份必然过期
 const detectedEfforts = ref({})
 
+// 渠道实时目录的元数据（按模型 id 索引）：积分价 / 协议 / 档位 / 限免 / 订阅。
+// 这些信息只在渠道目录里有，Provider 配置的 sanitizeModels 不会保留，所以单独拉一份合并展示。
+const channelMeta = ref({})
+// 实测汇率：「渠道/模型」→ { credits, tokens, perMillion }
+const measuredRates = ref({})
+
 // 某个模型可选的档位：优先用探测结果，探测不到（通用 Provider / 目录还没采到）回落固定四档。
 // 渠道源里模型 id 自带渠道前缀（workbuddy/glm-5.3），直接按 id 查即可
 function effortsOf(model) {
@@ -451,6 +522,163 @@ function onEffortSelect(model, value) {
   }
   model.custom = false
   model.reasoningEffort = value
+}
+
+// 渠道源的模型 chip 上直接快切档位（不进编辑弹窗、不整份提交 Provider）。
+// name 为 Provider 名，只有渠道源才走这条专用接口。
+async function onChipEffort(name, model, value) {
+  const old = model.reasoningEffort || ''
+  if (value === '__custom') {
+    // 自定义档位需要手填，交给编辑弹窗，这里不擅自写入
+    showToast('自定义档位请在「编辑」里填写')
+    return
+  }
+  model.reasoningEffort = value
+  if (name !== 'channels') return // 通用源沿用整份保存，这里先只改界面值
+  try {
+    const res = await setChannelModelEffort(model.id, value)
+    if (!res?.ok) throw new Error(res?.error || '保存失败')
+    showToast(value ? `已将 ${model.displayName || model.id} 档位设为 ${value}` : '已恢复默认档位')
+  } catch (err) {
+    model.reasoningEffort = old // 失败回滚
+    showToast('档位保存失败：' + err.message, 'error', 6000)
+  }
+}
+
+// 渠道目录里某个模型的元数据（meta 行 id 已带渠道前缀，如 trae/glm-5.4）
+function metaOf(model) {
+  return channelMeta.value[model.id] || null
+}
+
+// 积分价文案：折后价与原价不同时一起显示；倍率只是价签，不代表逐请求实扣积分
+function creditRateText(model) {
+  const meta = metaOf(model)
+  if (!meta || !Number.isFinite(meta.creditRate)) return ''
+  const cur = `积分 ×${meta.creditRate}`
+  if (Number.isFinite(meta.creditRateBase) && meta.creditRateBase !== meta.creditRate) {
+    return `${cur}（原 ×${meta.creditRateBase}）`
+  }
+  return cur
+}
+
+// 上游没有价目表的渠道（Qoder 只有逐请求实扣、没有模型倍率）改用实测汇率：
+// 近 30 天该模型实际扣掉的积分 ÷ token。它是「量出来的」不是「标价的」，
+// 所以文案与提示都跟倍率分开写，不让两者被当成同一个口径。
+function measuredRateText(model) {
+  if (creditRateText(model)) return '' // 有官方价签就不显示实测值，避免两个数字打架
+  const row = measuredRates.value[model.id]
+  if (!row) return ''
+  return `实测 ${row.perMillion} 积分/百万`
+}
+
+function measuredRateTitle(model) {
+  const row = measuredRates.value[model.id]
+  if (!row) return ''
+  return `实测汇率：近 30 天 ${formatNumber(row.tokens)} token 共扣 ${row.credits} 积分，折算每百万 token ${row.perMillion} 积分（上游未提供模型价目表）`
+}
+
+// 档位当前值文案：显示模型实际使用的档位（配置了就用配置，否则用目录默认档）
+function effortText(model) {
+  const configured = (model.reasoningEffort || '').trim()
+  if (configured) return configured
+  const meta = metaOf(model)
+  return meta?.defaultEffort || ''
+}
+
+// 某模型可选的上下文档位：只认上游目录声明的那些（Trae 的 dev/max、WorkBuddy 的
+// supportedLengths）。目录没声明就返回空 —— 空表示不给选，绝不用预设值凑数，
+// 因为上游只接受它自己声明过的窗口，填别的直接被拒。
+function contextOptionsOf(model) {
+  const meta = metaOf(model)
+  return Array.isArray(meta?.contextOptions) ? meta.contextOptions : []
+}
+
+// 上下文下拉的当前显示值：留空 = 跟随目录默认；否则按数值匹配（'600000' 与 600000 视为同档）
+function contextSelectValue(model, options) {
+  if (model.maxContext === null || model.maxContext === undefined || model.maxContext === '') return ''
+  const value = Number(model.maxContext)
+  if (!Number.isFinite(value)) return ''
+  return options.some(each => Number(each) === value) ? String(value) : ''
+}
+
+// 编辑弹窗里的上下文档位选择：写入 model.maxContext，保存时随整份 models 提交
+function onContextSelect(model, value) {
+  model.maxContext = value === '' ? null : Number(value)
+}
+
+// 渠道源模型 chip 上直接快切上下文档位（不进编辑弹窗、不整份提交 Provider）
+async function onChipContext(name, model, value) {
+  const old = model.maxContext
+  model.maxContext = value === '' ? null : Number(value)
+  if (name !== 'channels') return // 通用源沿用整份保存，这里先只改界面值
+  try {
+    const res = await setChannelModelContext(model.id, model.maxContext)
+    if (!res?.ok) throw new Error(res?.error || '保存失败')
+    const text = model.maxContext ? formatNumber(model.maxContext) : '目录默认'
+    showToast(`已将 ${model.displayName || model.id} 上下文设为 ${text}`)
+  } catch (err) {
+    model.maxContext = old // 失败回滚
+    showToast('上下文保存失败：' + err.message, 'error', 6000)
+  }
+}
+
+// 拉渠道实时目录元数据，按模型 id 建索引。
+// /api/channels/models 用的是 snake_case（credit_rate / need_subscription / ...），
+// 档位则在嵌套的 reasoning 里；这里统一归一成 camelCase 供 chip 读取。
+async function loadChannelMeta() {
+  try {
+    const data = await channelModels()
+    const map = {}
+    for (const row of data?.models || []) {
+      if (!row || typeof row.id !== 'string') continue
+      map[row.id] = {
+        ...row,
+        creditRate: Number.isFinite(row.credit_rate) ? row.credit_rate : row.creditRate,
+        creditRateBase: Number.isFinite(row.credit_rate_base) ? row.credit_rate_base : row.creditRateBase,
+        needSubscription: row.need_subscription ?? row.needSubscription,
+        limitedFree: row.limited_free ?? row.limitedFree,
+        efforts: row.reasoning?.efforts || row.efforts || [],
+        defaultEffort: row.reasoning?.defaultEffort || row.defaultEffort || '',
+        contextOptions: Array.isArray(row.context_options) ? row.context_options : []
+      }
+    }
+    channelMeta.value = map
+  } catch {
+    /* 目录取不到时标签与档位回落：不影响其余功能 */
+  }
+}
+
+// 没有上游价目表的渠道用实测汇率兜底：近 30 天「渠道-账号-模型」明细里的
+// 实扣积分 ÷ token。只在模型确实有积分消耗时才算，避免 0 除以 0 造出假的 0。
+async function loadMeasuredRates() {
+  try {
+    const data = await getTokenBreakdown(30, 0)
+    const acc = {}
+    for (const entry of data?.entries || []) {
+      const channel = entry.channel
+      const model = entry.model
+      if (!channel || !model) continue
+      const id = `${channel}/${model}`
+      const totals = entry.totals || {}
+      const credits = Number(totals.creditsUsed)
+      const tokens = Number(totals.total)
+      if (!Number.isFinite(credits) || !Number.isFinite(tokens) || credits <= 0 || tokens <= 0) continue
+      if (!acc[id]) acc[id] = { credits: 0, tokens: 0 }
+      acc[id].credits += credits
+      acc[id].tokens += tokens
+    }
+    const map = {}
+    for (const [id, row] of Object.entries(acc)) {
+      map[id] = {
+        credits: Math.round(row.credits * 100) / 100,
+        tokens: row.tokens,
+        perMillion: Math.round((row.credits / row.tokens) * 1e6 * 100) / 100
+      }
+    }
+    measuredRates.value = map
+  } catch {
+    /* 明细取不到就没有实测汇率：不显示，不猜 */
+  }
 }
 
 // 生成一行空白模型配置
@@ -491,14 +719,124 @@ function searchVisibleModels(provider, name) {
   return models.filter(model => matchModelKeyword(model, name))
 }
 
-function visibleModels(provider, name) {
-  const models = searchVisibleModels(provider, name)
-  // 搜索时这一家的命中全部可见（搜出 5 个还折叠 3 个等于没搜到）
-  if (modelKeywordActive.value) return models
-  return expanded.value.has(name) ? models : models.slice(0, MODEL_COLLAPSE_LIMIT)
+// 渠道 id → 展示名。Providers 页只在这里用到，所以不跟 Channels.vue 共享常量：
+// 共享就得为一个字符串把两个页面耦合起来，改名时反而更容易漏。
+const CHANNEL_GROUP_LABELS = {
+  trae: 'Trae',
+  qoder: 'Qoder 国际版',
+  qodercn: 'Qoder 国内版',
+  workbuddy: 'WorkBuddy 国内版',
+  'workbuddy-global': 'WorkBuddy 国际版'
 }
 
-// 切换某个 Provider 的模型展开状态
+// 渠道 id（模型 id 里「/」前那一段）
+function channelOfModel(model) {
+  const id = String(model?.id || '')
+  const idx = id.indexOf('/')
+  return idx === -1 ? '' : id.slice(0, idx)
+}
+
+// chip 上只显示模型自己的名字：分组标题已经写着是哪一家，再带「trae · 」是重复。
+// 只对渠道源剥掉渠道前缀 —— 普通源（OpenRouter 之类）的 id 本身就可能带「/」，
+// 那是模型名的一部分，不能动。
+function baseModelName(provider, model) {
+  const pretty = model?.displayName || model?.name
+  if (pretty) return pretty
+  const id = String(model?.id || '')
+  if (provider?.type !== 'channel') return id
+  const idx = id.indexOf('/')
+  return idx === -1 ? id : id.slice(idx + 1)
+}
+
+// 上游协议名 → 人话。Trae 的通道名来自目录的 function 字段，
+// 客户端里没有静态文案（服务端下发），所以按功能族归纳；未收录的原样显示。
+const PROTOCOL_MEANINGS = {
+  chat_v3: '普通聊天通道，多轮对话',
+  chat: '普通聊天通道',
+  inline_chat: '编辑器内联对话',
+  solo_agent: 'SOLO 智能体：代理模式，可自动跨文件改动',
+  solo_agent_remote: 'SOLO 智能体（远端执行）',
+  solo_agent_lite: 'SOLO 智能体（轻量档）',
+  solo_coder: 'SOLO 代码模式：只改代码',
+  solo_work_lite: '轻量工作模式：单轮任务，不做深度思考',
+  solo_work_remote: '轻量工作模式（远端执行）',
+  solo_builder: 'SOLO 项目构建',
+  builder: '项目构建',
+  builder_v3: '项目构建（v3）',
+  ui_builder_v2: '界面构建（v2）',
+  solo_design_lite: '设计稿生成（轻量档）',
+  solo_design_remote: '设计稿生成（远端执行）',
+  git_ai: '生成 Git 提交信息',
+  code_reviewer: '代码审查',
+  code_review_summary: '代码审查摘要',
+  multimodal: '多模态（图片/视频理解）',
+  system_diagnosis: '系统诊断',
+  custom_agent_generation: '自定义智能体生成',
+  utils: '通用工具调用'
+}
+
+function protocolTitle(proto) {
+  if (!proto) return ''
+  const meaning = PROTOCOL_MEANINGS[proto]
+  return meaning ? `上游协议 ${proto}：${meaning}` : `上游协议 ${proto}（该通道没有中文说明）`
+}
+
+function creditRateTitle() {
+  return '积分倍率：同量 token 花费的积分相对基准价的倍数；上游不回报逐请求积分，实际消耗按账号余额差出'
+}
+
+// Trae 上游不消费 reasoning_effort（各档实测无差异、非法值也照常返回），
+// 档位下拉对它只是记录，切了不生效 —— 这一点必须写在提示里，不能让用户以为生效了
+function effortsIgnored(model) {
+  return channelOfModel(model) === 'trae'
+}
+
+// chip 的悬停详情：把标签里省略的信息一次说清
+function chipTitle(name, provider, model) {
+  const parts = [`${name}/${model.id}`, `上下文 ${formatLimit(model.maxContext)}`, `输出 ${formatLimit(model.maxOutput)}`]
+  if (provider?.type === 'channel' && metaOf(model)) {
+    const rate = creditRateText(model) || measuredRateText(model)
+    if (rate) parts.push(rate)
+    if (metaOf(model).protocol) parts.push(protocolTitle(metaOf(model).protocol))
+    if (metaOf(model).needSubscription) parts.push('需订阅账号')
+    if (metaOf(model).limitedFree) parts.push('限时免费')
+    if (effortText(model)) parts.push(`档位 ${effortText(model)}`)
+    if (effortsIgnored(model) && metaOf(model).efforts?.length) parts.push('该渠道上游不认档位字段，切了也不生效')
+  }
+  return parts.join('｜')
+}
+
+// 模型列表渲染结构：渠道源按上游渠道分组（一组一个标题），普通源仍是一条平铺列表。
+// 每组各自折叠，折叠状态的 key 是「源/分组」，与整源的 key 区分开。
+function modelEntries(name, provider) {
+  const models = searchVisibleModels(provider, name)
+  if (provider?.type !== 'channel') {
+    const own = expanded.value.has(name)
+    const shown = modelKeywordActive.value || own ? models : models.slice(0, MODEL_COLLAPSE_LIMIT)
+    const rows = shown.map(model => ({ key: `${name}/${model.id}`, model }))
+    if (!modelKeywordActive.value && !own && models.length > MODEL_COLLAPSE_LIMIT) {
+      rows.push({ key: `${name}#more`, more: { key: name, models } })
+    }
+    return rows
+  }
+  // 按 id 前缀分组，顺序跟随目录（目录已按渠道排好）。
+  // 渠道源里每组只有几个模型（就是各渠道已启用的那些），不再逐组折叠 ——
+  // 折了反而要多点一次才能看全，还把分组标题挤成一串。
+  const groups = new Map()
+  for (const model of models) {
+    const channel = channelOfModel(model) || name
+    if (!groups.has(channel)) groups.set(channel, [])
+    groups.get(channel).push(model)
+  }
+  const rows = []
+  for (const [channel, list] of groups) {
+    rows.push({ key: `${name}/${channel}#head`, group: { key: `${name}/${channel}`, label: CHANNEL_GROUP_LABELS[channel] || channel, models: list } })
+    for (const model of list) rows.push({ key: `${name}/${channel}/${model.id}`, model })
+  }
+  return rows
+}
+
+// 切换某个 Provider（或其中某个渠道分组）的模型展开状态
 function toggleExpand(name) {
   const next = new Set(expanded.value)
   if (next.has(name)) next.delete(name)
@@ -1057,6 +1395,8 @@ onMounted(() => {
   loadModelData()
   loadModelHealth()
   loadModelEfforts()
+  loadChannelMeta()
+  loadMeasuredRates()
   openForOnboarding()
 })
 
@@ -1073,6 +1413,8 @@ onActivated(() => {
   loadModelData()
   loadModelHealth()
   loadModelEfforts()
+  loadChannelMeta()
+  loadMeasuredRates()
 })
 
 // 启动引导的「添加模型来源」直接落到新增弹窗上（?onboarding=add）。
@@ -1322,13 +1664,14 @@ function openForOnboarding() {
 .model-chip {
   display: grid;
   /* 定宽四列 + 名字吃掉剩余宽度：所有模型块长得一样，右边缘也对得齐。
-     meta 列给到 128px —— 最长的是「1,000,000 / 131,072」，96px 会被截断 */
-  grid-template-columns: minmax(0, 1fr) 128px 84px 72px 72px;
+     meta 列给 auto —— 渠道模型那里是两个带标签的下拉并排，写死宽度会把它们挤成
+     上下两行、每行撑到 90px 高（改版前就是这个毛病） */
+  grid-template-columns: minmax(0, 1fr) auto 84px 72px 72px;
   align-items: center;
   gap: 10px;
   width: 100%;
   /* 名字换行时不比单行矮：整列高度一致，宁可高一点也不要省略号 */
-  min-height: 44px;
+  min-height: 40px;
   background: var(--bg-hover);
   border: 1px solid var(--border-2);
   border-radius: var(--radius-sm);
@@ -1373,6 +1716,13 @@ function openForOnboarding() {
 }
 
 .chip-meta {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  /* 窗口窄时两个下拉退到第二行，而不是把模型名压成省略号 */
+  flex-wrap: wrap;
+  gap: 6px 8px;
   color: var(--text-weak);
   font-size: var(--fs-mini);
   white-space: nowrap;
@@ -1380,6 +1730,106 @@ function openForOnboarding() {
   text-align: right;
   /* 数字等宽：上下文/输出一列的逗号与斜杠对得齐 */
   font-variant-numeric: tabular-nums;
+}
+
+/* 通用源（非渠道）这里只有「上下文 / 输出」一行文字 */
+.chip-limits {
+  margin-left: auto;
+}
+
+/* 带小标题的下拉组：标签在上、控件在下的堆叠会把行撑高，
+   改成「标签 + 控件」同一行、标签只是弱化前缀 */
+.chip-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chip-field-label {
+  font-size: var(--fs-mini);
+  color: var(--text-faint);
+}
+
+/* 模型 chip 里的轻量详情标签（积分倍率 / 协议 / 订阅 / 限免） */
+.chip-tag {
+  display: inline-block;
+  padding: 0 4px;
+  margin-left: 4px;
+  font-size: var(--fs-mini);
+  font-weight: 400;
+  color: var(--text-weak);
+  background: var(--bg-card);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.chip-tag-rate {
+  color: var(--primary);
+}
+
+.chip-tag-sub {
+  color: var(--warn-text, var(--text-2));
+}
+
+.chip-tag-free {
+  color: var(--success);
+  border-color: var(--success);
+}
+
+/* 协议标签只是通道名，别用主色抢积分价的注意力 */
+.chip-tag-proto {
+  color: var(--text-faint);
+}
+
+/* 渠道分组标题：一行小字 + 数量，比给每个 chip 都加「trae · 」前缀干净得多 */
+.chip-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 0 2px 0 4px;
+}
+
+.row-models > .chip-group-head:first-child {
+  margin-top: 0;
+}
+
+.chip-group-name {
+  font-size: var(--fs-mini);
+  font-weight: 600;
+  color: var(--text-2);
+  letter-spacing: 0.02em;
+}
+
+.chip-group-count {
+  font-size: var(--fs-mini);
+  color: var(--text-faint);
+}
+
+/* 渠道模型 chip 上的档位快切 */
+.chip-effort {
+  max-width: 116px;
+  height: 22px;
+  padding: 0 4px;
+  font-size: var(--fs-mini);
+  color: var(--text-2);
+  background: var(--bg-card);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+/* 上下文档位的文案更长（1,000,000），单独放宽一点 */
+.chip-context {
+  max-width: 132px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chip-effort:focus {
+  outline: none;
+  border-color: var(--primary);
 }
 
 /* 状态格：响应耗时 / 失败 / 失活都放这一格，右对齐，宽度固定不跳动 */

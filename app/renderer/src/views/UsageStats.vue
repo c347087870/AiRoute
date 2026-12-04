@@ -113,7 +113,7 @@
                 <th>缓存写</th>
                 <th>缓存命中率</th>
                 <th>积分</th>
-                <th title="累计 Token ÷ 累计积分 × 100；没有逐请求积分的渠道显示 -">100 积分 ≈ Token</th>
+                <th title="累计 Token ÷ 累计积分 × 100；没有积分的渠道显示 -">100 积分 ≈ Token</th>
               </tr>
             </thead>
             <tbody>
@@ -152,7 +152,7 @@
           {{ loading ? '加载中…' : '暂无数据：统计只覆盖启用后的请求，请求日志保留 90 天、逐日明细保留 35 天' }}
         </div>
         <div v-if="tableRows.length" class="table-note">
-          Trae 的积分按余额差分记录，只能到账号维度，模型行的积分与换算比显示 -
+          Trae 的积分只能从账号余额差出来，模型行的积分按当天 token 占比分摊，仅供估算
         </div>
       </div>
     </div>
@@ -403,11 +403,11 @@ function formatRatio(value) {
   return Number.isFinite(number) ? formatNumber(Math.round(number)) : '-'
 }
 
-// Trae 没有逐请求积分（只有账号级的余额差分），模型行显示 - 而不是 0，避免看起来「不花钱」
+// 没有积分的渠道显示 - 而不是 0，避免看起来「不花钱」
 function creditText(row) {
   const credits = Number(row.totals.creditsUsed) || 0
   if (credits > 0) return formatCredit(credits)
-  return row.channel === 'trae' ? '-' : '0'
+  return '-'
 }
 
 async function load() {

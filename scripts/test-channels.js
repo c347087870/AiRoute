@@ -42,6 +42,7 @@ const fakeRuntime = {
   handles: model => model.startsWith('gemini/') && !model.includes('missing'),
   rpc: async body => ({ ok: true, value: { echo: body } }),
   complete: async (request, onChunk) => {
+    fakeRuntime.lastRequest = request
     // 上游目录里「可见但此刻调不通」的条目：测试接口应换下一个模型重试
     if (request.model === 'gemini/dead-model') {
       throw new Error('上游拒调（code=4001）')
@@ -275,8 +276,71 @@ check('按渠道测试：只在指定渠道的模型里挑候选', async () => {
   }
 })
 
+check('连通性测试带上渠道源里选定的上下文档位', async () => {
+  // 面板点「测」走的就是这条链路。档位存在渠道源的模型项里（maxContext），
+  // 测试不带上它会去走全局默认档 —— 测到的和真实请求不是同一档
+  const modelsFile = path.join(dataDir, 'models.json')
+  const backup = fs.readFileSync(modelsFile)
+  fs.writeFileSync(modelsFile, JSON.stringify({
+    channels: {
+      type: 'channel',
+      displayName: '账号渠道（10 家）',
+      models: [{ id: 'gemini/gemini-2.5-pro', maxContext: 1000000 }]
+    }
+  }, null, 2))
+  try {
+    const res = await request('POST', '/api/channels/test', { provider: 'gemini', model: 'gemini/gemini-2.5-pro' })
+    assert.equal(res.status, 200, res.text)
+    assert.deepEqual(fakeRuntime.lastRequest.maxContext, 1000000, '测试请求应带上选中的档位')
+
+    // 没配置档位的模型不能凭空带一个数：交给渠道自己的默认档
+    fs.writeFileSync(modelsFile, JSON.stringify({
+      channels: { type: 'channel', displayName: '账号渠道（10 家）', models: [{ id: 'gemini/gemini-2.5-pro' }] }
+    }, null, 2))
+    const plain = await request('POST', '/api/channels/test', { provider: 'gemini', model: 'gemini/gemini-2.5-pro' })
+    assert.equal(plain.status, 200, plain.text)
+    assert.equal(fakeRuntime.lastRequest.maxContext, undefined, '未选档位时不应带 maxContext')
+  } finally {
+    fs.writeFileSync(modelsFile, backup)
+  }
+})
+
+check('上下文档位：只收上游声明的档，越界值带可选档回绝', async () => {
+  // 面板的上下文下拉走这个接口。上游只认自己声明的窗口，填别的会直接 400，
+  // 所以这里必须拦住并把可选档一起带回去，前端才能只列这些值。
+  const realRows = fakeRuntime.publicModelRows
+  fakeRuntime.publicModelRows = () => [{
+    id: 'gemini/gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    owned_by: 'gemini',
+    context_window: 1000000,
+    context_options: [1000000, 2000000]
+  }]
+  const modelsFile = path.join(dataDir, 'models.json')
+  const backup = fs.readFileSync(modelsFile)
+  try {
+    const bad = await request('PUT', '/api/channels/model-context', { model: 'gemini/gemini-2.5-pro', maxContext: 1234 })
+    assert.equal(bad.status, 400, bad.text)
+    const badBody = JSON.parse(bad.text)
+    assert.deepEqual(badBody.options, [1000000, 2000000], '拒绝时要把可选档一起带回去')
+    assert.match(badBody.error, /只能取上游声明的档位/)
+
+    const ok = await request('PUT', '/api/channels/model-context', { model: 'gemini/gemini-2.5-pro', maxContext: 2000000 })
+    assert.equal(ok.status, 200, ok.text)
+    const saved = JSON.parse(fs.readFileSync(modelsFile, 'utf8'))
+    assert.equal(saved.channels.models.find(m => m.id === 'gemini/gemini-2.5-pro').maxContext, 2000000)
+
+    const cleared = await request('PUT', '/api/channels/model-context', { model: 'gemini/gemini-2.5-pro', maxContext: null })
+    assert.equal(cleared.status, 200, cleared.text)
+    const after = JSON.parse(fs.readFileSync(modelsFile, 'utf8'))
+    assert.equal(after.channels.models.find(m => m.id === 'gemini/gemini-2.5-pro').maxContext, undefined, '清空要真的删字段')
+  } finally {
+    fakeRuntime.publicModelRows = realRows
+    fs.writeFileSync(modelsFile, backup)
+  }
+})
+
 check('运行时没有的模型：无路可退时透出 404，而不是 500', async () => {
-  // AiRoute 按「当前模型」路由，请求体里的 model 不参与选源。
   // 自动切换上线后，只要还有别的候选就会换过去，所以这里把候选收成只剩这一个，
   // 才能验证「谁都接不住」时的错误分类
   const modelsFile = path.join(dataDir, 'models.json')
