@@ -68,7 +68,7 @@
       <!-- 卡片拖拽是自绘的（指针事件 + 跟手浮层 + 虚线占位），不走 HTML5 原生拖拽：
            原生拖影只能是一张静态快照，配不上实时让位的卡片，看起来像两张卡在打架 -->
       <div ref="gridEl" class="ch-grid">
-        <!-- WorkBuddy：渠道包里的第 11 家（模型目录由 worker 里的适配器代理到主进程，
+        <!-- WorkBuddy：与 Trae / Qoder 并列的第五家（模型目录由适配器代理到主进程，
              补全由 router 直通主进程的 forwardChat）。积分构成 / 成长任务 / 定时任务
              那些低频页面留在 /workbuddy 子页面，不往卡片里塞。
              国内版 / 国际版拆成两张独立卡：两边本来就是两个站点、两套入口，
@@ -426,6 +426,8 @@
               <span v-if="row.model.isFree" class="ch-tag free">免费</span>
               <span v-if="row.model.needSubscription" class="ch-tag" title="该模型需要付费订阅身份，免费账号调用会被上游冷却">订阅</span>
               <span v-if="row.model.limitedFree" class="ch-tag free" title="上游限时免费活动中">限免</span>
+              <span v-if="Number.isFinite(row.model.creditRate)" class="ch-tag" title="积分价签（仅为相对价格，实际消耗从账号余额差出）">×{{ row.model.creditRate }}</span>
+              <span v-if="row.model.protocol" class="ch-tag" title="上游 API 协议通道">{{ row.model.protocol }}</span>
             </button>
           </div>
           <div v-else class="text-muted ch-enabled-empty">
@@ -497,6 +499,8 @@
               <span v-if="m.isFree" class="ch-tag free">免费</span>
               <span v-if="m.needSubscription" class="ch-tag" title="该模型需要付费订阅身份，免费账号调用会被上游冷却">订阅</span>
               <span v-if="m.limitedFree" class="ch-tag free" title="上游限时免费活动中">限免</span>
+              <span v-if="Number.isFinite(m.creditRate)" class="ch-tag" title="积分价签（仅为相对价格，实际消耗从账号余额差出）">×{{ m.creditRate }}</span>
+              <span v-if="m.protocol" class="ch-tag" title="上游 API 协议通道">{{ m.protocol }}</span>
               <span v-if="m.dead" class="ch-tag bad">已失效</span>
               <!-- 失活：点标签恢复（外层按钮的点击是开关模型，必须 stop） -->
               <span
@@ -1402,7 +1406,15 @@ async function loadWorkbuddyModels() {
         disabled: !enabledIds.has(model.id),
         dead: false,
         // 上游促销限免标记（/api/workbuddy/models 的模型条目直接携带）
-        ...(model.limitedFree === true ? { limitedFree: true } : {})
+        ...(model.limitedFree === true ? { limitedFree: true } : {}),
+        // 档位与上下文档位：只用于 title 展示，切换入口在「模型来源」页
+        // （那里改的是渠道源里的模型项，两个页面读的是同一份配置）
+        ...(Array.isArray(model.efforts) && model.efforts.length > 0
+          ? { efforts: model.efforts, defaultEffort: model.defaultEffort || '' }
+          : {}),
+        ...(Array.isArray(model.contextOptions) && model.contextOptions.length > 0
+          ? { contextOptions: model.contextOptions }
+          : {})
       }))
     } catch {
       /* 该区域没有账号：不显示这个组 */
@@ -1447,7 +1459,7 @@ function consoleUrlOf(providerId, slotKey) {
 function openConsole(providerId, slotKey) {
   const url = consoleUrlOf(providerId, slotKey)
   if (!url) {
-    // 没有默认值的渠道（目前只有 Raccoon）：如实说没有，别弹一个填不了的编辑器
+    // 没有默认值的渠道（目前都不缺）：如实说没有，别弹一个填不了的编辑器
     showToast('这家还没有内置的个人中心链接', 'error', 3500)
     return
   }
@@ -2076,7 +2088,21 @@ function modelTitle(providerId, m) {
   if (health?.offline) return `已失活：${health.detail || health.reason || '原因未知'}（点「失活」标签恢复）${tested}`
   if (m.dead) return `已判定为上游下线（${m.id}），点击让它重新显示${tested}`
   const action = m.disabled ? '点击打开' : '点击关闭'
-  return `${action}｜配置引用：channels/${providerId}/${m.id}${tested}`
+  // 渠道详情：积分价只是价签（逐请求实扣从账号余额差出来）、协议、推理档位
+  let detail = ''
+  if (Number.isFinite(m.creditRate)) {
+    detail += `｜积分 ×${m.creditRate}`
+    if (Number.isFinite(m.creditRateBase) && m.creditRateBase !== m.creditRate) detail += `（原 ×${m.creditRateBase}）`
+  }
+  if (m.protocol) detail += `｜协议 ${m.protocol}`
+  const effort = (m.efforts?.length && m.defaultEffort) ? m.defaultEffort : ''
+  if (effort) detail += `｜默认档位 ${effort}`
+  // 上下文档位：这里只说上游声明了哪些档，切换入口在「模型来源」页
+  // （模型方块外层是按钮，塞下拉会与「开关模型」抢点击）
+  if (Array.isArray(m.contextOptions) && m.contextOptions.length > 1) {
+    detail += `｜上下文档位 ${m.contextOptions.join(' / ')}（在「模型来源」里切换）`
+  }
+  return `${action}｜配置引用：channels/${providerId}/${m.id}${detail}${tested}`
 }
 
 // 统一的模型开关写入口：两个渠道体系的存储语义不同。
@@ -2532,7 +2558,7 @@ async function wbRemove(acct) {
 }
 
 // ==================== 一键签到 ====================
-// 覆盖渠道包里能领积分的九个渠道 + WorkBuddy 国内版账号，逐渠道顺序执行：
+// 覆盖能领积分的各渠道 + WorkBuddy 国内版账号，逐渠道顺序执行：
 //   · 渠道包的 credits.claimAll 内部已经是逐账号顺序领取，这里再并发只会一起撞上游风控；
 //   · WorkBuddy 复用调度器的签到任务（自带全账号限速与连登管家），不另写一遍循环。
 // 单渠道失败不中断后面的渠道，原因写进该卡片的「领取结果」，顶部只汇总。
@@ -2846,8 +2872,8 @@ onUnmounted(() => {
 
 /* ===== 渠道卡片 ===== */
 /* 一家渠道一行。原来是 auto-fill / minmax(430px) 的多列瀑布，
-   但每张卡的内容量差得很远（WorkBuddy 两个区、ZCode 两个号 + 平台下拉，
-   而 LobsterAI / Cline 只有一个号），多列时卡片高度参差不齐，同一行的
+   但每张卡的内容量差得很远（WorkBuddy 两个区、Qoder 两个版本各有多个号，
+   而 Trae 通常是两三个号），多列时卡片高度参差不齐，同一行的
    空白只能由旁边那张卡承担；单列之后宽度统一，账号行、按钮行的对齐
    才在同一基准线上，扫一眼能直接横向比对。 */
 .ch-grid {

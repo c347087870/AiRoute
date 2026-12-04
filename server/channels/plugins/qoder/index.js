@@ -45,7 +45,11 @@ module.exports = {
       listAccounts: provider => qoder.listAccounts(provider),
       listModels: provider => qoder.listModels(provider),
       complete: (provider, request, onChunk, signal) =>
-        qoder.complete({ provider, model: request.model, openAi: request.openAi }, onChunk, signal),
+        qoder.complete(
+          { provider, model: request.model, openAi: request.openAi, maxContext: request.maxContext },
+          onChunk,
+          signal
+        ),
 
       updateAccount: (provider, uid, patch) => qoder.updateAccount(provider, uid, patch),
       removeAccount: (provider, uid) => qoder.removeAccount(provider, uid),

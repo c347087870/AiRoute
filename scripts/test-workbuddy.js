@@ -2050,6 +2050,28 @@ async function main() {
     assert.strictEqual(Math.floor(catalogMod.contextWindowOf(M, 1000000, {}) * 0.8), 512000)
   })
 
+  // 上下文档位：上游 contextWindow.supportedLengths 是权威，面板只列这些档
+  test('contextOptionsOf：只回上游声明的档位，且按实测安全上限钳制', () => {
+    // 上游声明三档 → 原样给出（升序）
+    assert.deepStrictEqual(
+      catalogMod.contextOptionsOf('hy4std', [300000, 600000, 960000], 960000),
+      [300000, 600000, 960000]
+    )
+    // 命中实测安全上限的模型：超上限的档钳到上限并去重，不会出现两个相同档
+    assert.deepStrictEqual(
+      catalogMod.contextOptionsOf('deepseek-v4.1-flash', [300000, 600000, 1000000], 1000000),
+      [300000, 600000, 640000]
+    )
+    // 上游没声明 → 退回当前生效值单档，绝不凭空补 1M
+    assert.deepStrictEqual(catalogMod.contextOptionsOf('hy4std', undefined, 300000), [300000])
+    assert.deepStrictEqual(catalogMod.contextOptionsOf('hy4std', [], 300000), [300000])
+    // 声明值里有脏数据（0 / 负数 / 非数字）→ 过滤掉，不影响其余档
+    assert.deepStrictEqual(
+      catalogMod.contextOptionsOf('hy4std', [0, -1, 'abc', 300000], 300000),
+      [300000]
+    )
+  })
+
   await testAsync('modelsdev：成功索引缓存（TTL 内不重拉）', async () => {
     let calls = 0
     modelsdevMod.resetForTest()

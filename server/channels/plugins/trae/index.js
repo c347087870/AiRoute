@@ -44,7 +44,7 @@ module.exports = {
       listAccounts: () => Trae.listAccounts(),
       listModels: () => Trae.listModels(),
       complete: (provider, request, onChunk, signal) =>
-        Trae.complete({ model: request.model, openAi: request.openAi }, onChunk, signal),
+        Trae.complete({ model: request.model, openAi: request.openAi, maxContext: request.maxContext }, onChunk, signal),
 
       updateAccount: (provider, uid, patch) => Trae.updateAccount(uid, patch),
       removeAccount: (provider, uid) => Trae.removeAccount(uid),

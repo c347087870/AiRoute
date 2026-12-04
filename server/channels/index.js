@@ -90,6 +90,13 @@ function createRuntimeFacade(ownedRuntime) {
             : {},
           // 上游促销限免标记：与插件渠道（need_subscription/limited_free）同一出口
           ...(model.limitedFree === true ? { limited_free: true } : {}),
+          // 积分倍率：WorkBuddy 的价签在 /v3/config 的 credits 字段（如 "x0.03"），
+          // 与插件渠道的 credit_rate 同一出口，面板据此对所有渠道一视同仁地展示
+          ...Number.isFinite(model.rate) ? { credit_rate: model.rate } : {},
+          // 上游声明的上下文档位：面板下拉只列这些值
+          ...Array.isArray(model.contextOptions) && model.contextOptions.length > 0
+            ? { context_options: model.contextOptions }
+            : {},
         })
       }
     }

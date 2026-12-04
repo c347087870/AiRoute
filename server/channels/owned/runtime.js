@@ -129,6 +129,13 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
           ...model.needSubscription === true ? { need_subscription: true } : {},
           // 上游限免活动（折扣后费率为 0）
           ...model.limitedFree === true ? { limited_free: true } : {},
+          // 积分倍率价签：上游只报 token 不报积分，这个倍率是相对价格
+          ...Number.isFinite(model.creditRate) ? { credit_rate: model.creditRate } : {},
+          ...Number.isFinite(model.creditRateBase) ? { credit_rate_base: model.creditRateBase } : {},
+          // 该模型在上游走的 function 通道（chat_v3 / solo_agent …）
+          ...model.protocol ? { protocol: model.protocol } : {},
+          // 上游声明的上下文档位：面板下拉只列这些值，不让人手填
+          ...model.contextOptions?.length ? { context_options: model.contextOptions } : {},
           // 上游明确禁用的模型：照样列出来并说明原因，比「选到才报错」清晰
           ...model.disabledReason ? { disabled_reason: model.disabledReason } : {},
         }
@@ -156,7 +163,7 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
 
   // ── 旧数据迁移 ──
   //
-  // 渠道包把十个渠道的凭据存在同一个文件里（channel-credentials.json），
+  // 渠道包时代把这些渠道的凭据存在同一个文件里（channel-credentials.json），
   // 插件的凭据读写用的是**同一个文件、同一套键**，所以库里已有的账号
   // 无需复制 —— 只需要补一份「账号清单」（注册表），面板才列得出来。
   //
@@ -386,6 +393,11 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
               // Trae 的「需订阅身份」「限免活动」标记：插件目录原样透传
               ...model.needSubscription === true ? { needSubscription: true } : {},
               ...model.limitedFree === true ? { limitedFree: true } : {},
+              ...Number.isFinite(model.creditRate) ? { creditRate: model.creditRate } : {},
+              ...Number.isFinite(model.creditRateBase) ? { creditRateBase: model.creditRateBase } : {},
+              ...model.protocol ? { protocol: model.protocol } : {},
+              // 上游声明的上下文档位：模型行的上下文下拉只列这些值
+              ...model.contextOptions?.length ? { contextOptions: model.contextOptions } : {},
               ...model.disabledReason ? { disabledReason: model.disabledReason } : {},
               // 上游声明的思考档位：Provider 弹窗的档位下拉与 /v1/models 的声明都用它
               ...model.reasoning?.efforts?.length
@@ -609,7 +621,7 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
       if (!instance) {
         throw Object.assign(new Error(providerError(provider)), { statusCode: 404 })
       }
-      return instance.backend.complete(provider, { provider, model, openAi: request.openAi }, onChunk, signal)
+      return instance.backend.complete(provider, { provider, model, openAi: request.openAi, maxContext: request.maxContext }, onChunk, signal)
     },
     importLegacyAccounts,
     // 渠道运行参数：宿主与插件共读一份（面板内页写它）

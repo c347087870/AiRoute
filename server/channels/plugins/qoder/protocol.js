@@ -63,6 +63,11 @@ const PKCE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234
 //   · maxInputTokens 是官方 `max_input_tokens`（部分模型 180K），下发加密请求体时用它；
 //   · efforts 的默认档来自 `thinking_config.enabled.efforts[*].is_default`；
 //   · isFree 是官方 `is_free`（免费额度模型），面板据此打「免费」标签。
+//
+// 关于「上下文档位下拉」：客户端 0.6.1 确实有 availableContextWindows 字段，但那是
+// 服务端下发的（本地 bundle 里没有任何模型档位常量表），而这里没有可用的目录接口。
+// 因此每项只声明一个档（= contextWindow），面板就只有一个选项；将来官方开放切档时，
+// 给该项加 `contextWindows: [...]` 即可，listModels 与下发的 context_length 都会跟上。
 const COMMON_MODELS = [
   // auto 官方 enable=false（按账号套餐开放），保留 key 只为不打断已有配置
   { id: 'auto', name: 'Auto', contextWindow: 200000, maxInputTokens: 200000, supportsImage: true, supportsThinking: true },

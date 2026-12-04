@@ -177,6 +177,25 @@ async function main() {
     assert.equal(models.length, 1)
     assert.equal(models[0].contextWindow, 128000)
     assert.equal(models[0].contextWindowMax, 1000000)
+    // 面板下拉的选项只放上游真有的档：dev + max
+    assert.deepEqual(models[0].contextOptions, [128000, 1000000])
+  })
+
+  await test('上下文档位：上游只给 dev 时不瞎补 max 档', () => {
+    const models = protocol.parseBatchModelList({
+      function_configs: [{
+        function: 'solo_work_lite',
+        config_info_list: [{
+          config_name: 'demo-model',
+          usage: 'chat_completion',
+          context_window_tokens: { dev: 200000 },
+        }],
+      }],
+    })
+    assert.equal(models.length, 1)
+    assert.equal(models[0].contextWindowMax, undefined)
+    // 只有一档：面板给一个选项（不能选别的），绝不能凭空塞 1M
+    assert.deepEqual(models[0].contextOptions, [200000])
   })
 
   await test('重试分诊：400 的三种语义（抖动 / 积分耗尽 / 账号受限）', () => {

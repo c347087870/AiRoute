@@ -25,7 +25,7 @@ const WORKBUDDY_PREFIXES = { workbuddy: 'cn', 'workbuddy-global': 'global' }
 let timer = null
 let running = null
 
-// 配置里渠道模型的 id 第一段就是渠道包里的 provider（gemini/xxx、workbuddy/xxx），
+// 配置里渠道模型的 id 第一段就是渠道 provider（trae/xxx、workbuddy/xxx），
 // 和配置里的源名（channels）不是一回事
 function splitBySource(refs) {
   const channelGroups = new Map()

@@ -1536,12 +1536,27 @@ function raiseOutputBudget(bodyText, maxOutput) {
 
 // 模型上下文窗口与输出上限（供压缩判据与 max_tokens 兜底）
 // 上游模型目录命中优先，未命中回落静态兜底链；两者都拿不到时为 0（各自跳过对应动作）
+// 上下文档位：用户在面板里选过的值（启用清单里的 maxContext）优先，但只认上游声明过的档；
+// 没选过 / 选的档已不在目录里，回落上游目录值
 function modelCapsOf(r, model, realm) {
   const entry = findModelEntry(r, model, realm)
+  const picked = pickedContextOf(r, model, realm, entry)
   return {
-    contextWindow: catalogMod.contextWindowOf(model, entry && entry.maxContext, { dataDir: r.dataDir }),
+    contextWindow: catalogMod.contextWindowOf(model, picked || (entry && entry.maxContext), { dataDir: r.dataDir }),
     maxOutput: catalogMod.outputTokensOf(model, entry && entry.maxOutput, { dataDir: r.dataDir })
   }
+}
+
+// 启用清单里为该模型选的上下文档位（必须落在上游声明的档位里才算数）
+function pickedContextOf(r, model, realm, entry) {
+  const scope = realm === 'global' ? 'global' : 'cn'
+  const byRealm = (r && r.enabledModelsByRealm) || {}
+  const list = Array.isArray(byRealm[scope]) ? byRealm[scope] : []
+  const hit = list.find(m => m && m.id === model)
+  const value = Number(hit && hit.maxContext)
+  if (!Number.isFinite(value) || value <= 0) return 0
+  const options = entry && Array.isArray(entry.contextOptions) ? entry.contextOptions : []
+  return options.includes(value) ? value : 0
 }
 
 // 标记修复命中统计（还原成功记 INFO、识别到但拒绝记 WARN——
@@ -1726,8 +1741,14 @@ function getEnabledModelsWithEfforts(realm) {
       realm: scope,
       efforts: catalogMod.supportedEffortsOf(m.id, upstreamEfforts),
       defaultEffort: catalogMod.defaultEffortOf(m.id, upstreamEfforts, entry && entry.defaultEffort),
+      // 上游声明的上下文档位（/v3/config 的 contextWindow.supportedLengths）：
+      // 面板的上下文下拉只列这些值，用户选完写回启用清单的 maxContext
+      contextOptions: catalogMod.contextOptionsOf(m.id, entry && entry.contextOptions, m.maxContext),
       // 上游促销限免标记（/v3/config modelPromotions）随目录条目带出，供面板打「限免」标签
-      ...(entry && entry.limitedFree === true ? { limitedFree: true } : {})
+      ...(entry && entry.limitedFree === true ? { limitedFree: true } : {}),
+      // 积分倍率（/v3/config 的 credits，如 "x0.03"）：价签，面板按渠道一视同仁地展示。
+      // client.normalizeModelRate 返回的是字符串（"0.03"），所以这里先转成数字再判
+      ...(entry && Number.isFinite(Number(entry.rate)) ? { rate: Number(entry.rate) } : {})
     }
   })
 }

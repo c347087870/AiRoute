@@ -246,6 +246,22 @@ function defaultEffortOf(modelId, upstreamEfforts, upstreamDefault) {
   return efforts.includes(def) ? def : ''
 }
 
+// 上下文档位决策：上游 contextWindow.supportedLengths 是权威 —— 面板下拉只列这些档；
+// 上游没声明档位时退回「当前生效值」单档，绝不凭空补 1M（补了就是让人选到上游不认的档位）。
+// 命中实测安全上限的按上限钳制，钳制后可能重合，去重后仍按升序。
+function contextOptionsOf(modelId, supportedLengths, upstreamValue) {
+  const cap = CONTEXT_SAFE_CAP[String(modelId || '')]
+  const declared = Array.isArray(supportedLengths) ? supportedLengths.map(num).filter(v => v > 0) : []
+  const out = []
+  for (const value of declared) {
+    const clamped = cap > 0 && value > cap ? cap : value
+    if (!out.includes(clamped)) out.push(clamped)
+  }
+  if (out.length) return out.sort((a, b) => a - b)
+  const fallback = contextWindowOf(modelId, upstreamValue)
+  return fallback > 0 ? [fallback] : []
+}
+
 module.exports = {
   DEFAULT_CONTEXT_WINDOW,
   CONTEXT_SEED,
@@ -253,6 +269,7 @@ module.exports = {
   configure,
   resetForTest,
   contextWindowOf,
+  contextOptionsOf,
   outputTokensOf,
   supportedEffortsOf,
   defaultEffortOf

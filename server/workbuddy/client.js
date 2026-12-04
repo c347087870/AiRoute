@@ -1101,6 +1101,8 @@ function mapModelEntry(m) {
     // 上下文 / 输出上限：四级兜底链（上游值优先）
     maxContext: catalog.contextWindowOf(id, m.maxInputTokens),
     maxOutput: catalog.outputTokensOf(id, m.maxOutputTokens),
+    // 上游声明的上下文档位（contextWindow.supportedLengths）：面板下拉只列这些值
+    contextOptions: catalog.contextOptionsOf(id, m.contextWindow && m.contextWindow.supportedLengths, m.maxInputTokens),
     supportsImages: !!m.supportsImages,
     supportsReasoning: !!m.supportsReasoning,
     supportsToolCall: !!m.supportsToolCall,

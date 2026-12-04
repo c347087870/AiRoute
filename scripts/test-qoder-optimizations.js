@@ -214,6 +214,57 @@ async function main() {
     assert.ok(/^0\./.test(p.DESKTOP_CLIENT_VERSION), `DESKTOP_CLIENT_VERSION 应是 0.x，实际 ${p.DESKTOP_CLIENT_VERSION}`)
   })
 
+  await test('上下文档位：表里声明几档就列几档，未声明的窗口不下发', () => {
+    // 面板的上下文下拉取 listModels 的 contextOptions。客户端（0.6.1 的 nc(e,i)）
+    // 的规则是「不在 availableContextWindows 里就回落默认档」，所以这里只列声明值。
+    const qoder = createQoder({
+      dataDir: require('path').join(require('os').tmpdir(), `qoder-test-ctx-${process.pid}`),
+      logger: { info() {}, warn() {}, error() {} },
+      credentials: {
+        listCredentials: () => [],
+        getCredential: () => undefined,
+        setCredential: () => {},
+        removeCredential: () => {},
+      },
+      settings: { get: () => settingsModule.DEFAULTS },
+    })
+    const models = qoder.listModels('qoder')
+    for (const model of models) {
+      assert.ok(Array.isArray(model.contextOptions) && model.contextOptions.length > 0, `${model.id} 必须有上下文选项`)
+      for (const option of model.contextOptions) {
+        assert.ok(Number.isInteger(option) && option > 0, `${model.id} 选项必须是正数：${option}`)
+      }
+      // 单档时等于默认窗口；多档时必须包含默认窗口
+      assert.ok(model.contextOptions.includes(model.maxContext), `${model.id} 选项要含默认档 ${model.maxContext}`)
+    }
+  })
+
+  await test('上下文窗口进 wire：只发声明过的档，未声明的不发 context_length', async () => {
+    // buildAsk 里归一后经 wasm.buildInferPayload 落到 parameters.context_length。
+    // 这条链路以前整段没接（ask.contextWindow 从不设），所以单独守一道。
+    const wasm = require('../server/channels/plugins/qoder/wasm')
+    const model = protocol.PRODUCTS.qodercn.models.find(m => m.id === 'dfmodel')
+    const declared = Array.isArray(model.contextWindows) && model.contextWindows.length > 0
+      ? model.contextWindows
+      : [model.contextWindow]
+
+    const ask = {
+      modelKey: 'dfmodel',
+      userText: 'hi',
+      isReasoning: false,
+      history: [],
+      tools: [],
+      contextWindow: declared[declared.length - 1],
+      maxInputTokens: model.maxInputTokens,
+      business: { type: 'agent' },
+    }
+    const payload = wasm.buildInferPayload(ask, 'req-1')
+    assert.equal(payload.parameters.context_length, declared[declared.length - 1], '声明的档要进 context_length')
+
+    const plain = wasm.buildInferPayload({ ...ask, contextWindow: undefined }, 'req-2')
+    assert.equal(plain.parameters.context_length, undefined, '没选档就不要发 context_length')
+  })
+
   console.log('')
   if (failed > 0) {
     console.log(`${passed} 项通过，${failed} 项失败`)

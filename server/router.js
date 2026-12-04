@@ -267,10 +267,10 @@ async function handleRequest(req, res) {
     const provider = entry.provider
     const isFallback = entry.ref !== primaryRef
 
-    // Channel 类型：渠道包（十家免费账号 + WorkBuddy 的国内版/国际版）
+    // Channel 类型：账号渠道（Trae / Qoder 国内版 / Qoder 国际版 + WorkBuddy 国内版 / 国际版）
     if (models.isChannelProvider(provider)) {
       try {
-        // WorkBuddy 的补全不走 worker：它的 payload 管线在主进程，绕进渠道包
+        // WorkBuddy 的补全不走插件：它的 payload 管线在主进程，绕进渠道插件
         // 的 GenerateOptions 再转回 OpenAI 是两次有损转换（见 worker.mjs 注释）
         const realm = channelWorkbuddyRealm(entry.model.id)
         if (realm) {
@@ -752,6 +752,9 @@ async function channelTestAttempt(model, signal, onFirstChunk) {
   const collector = channelSse.createCollector(model)
   await rt.complete({
     model,
+    // 测的就是「用户在面板里选的那一档」：档位存在渠道源的模型项里，
+    // 不带上会让测试走全局默认档，测出来的结果与真实请求不是一回事
+    maxContext: modelMaxContextOf(model),
     openAi: { messages: [{ role: 'user', content: 'ping' }], max_tokens: 64, stream: false }
   }, chunk => {
     markFirst()
@@ -760,10 +763,20 @@ async function channelTestAttempt(model, signal, onFirstChunk) {
   return { completion: collector.completion(), firstChunkMs: firstAt ? firstAt - startedAt : Date.now() - startedAt }
 }
 
-// Channel 类型 Provider 的请求转发：十个免费账号渠道（LobsterAI / Qoder / TRAE /
-// Cline / Loomy / Raccoon / MiniMax / ZCode / Gemini / Qoder CN）。
-// 真正的协议适配、登录态、账号池、限流标记都在 worker 里的渠道包；这里只做
-// 「协议收口 + 转帧 + 记账」。换号逻辑因此不在这里 —— 渠道包内部已经闭环，
+// 渠道源里某个模型项选定的上下文档位（测试链路用；正常转发走 entry.model.maxContext）
+function modelMaxContextOf(ref) {
+  const config = getConfig()
+  const source = config[CHANNEL_PROVIDER_ID]
+  const list = Array.isArray(source?.models) ? source.models : []
+  const hit = list.find(item => (typeof item === 'string' ? item : item && item.id) === ref)
+  const value = Number(hit && hit.maxContext)
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+// Channel 类型 Provider 的请求转发：账号渠道（Trae / Qoder 国内版 / Qoder 国际版 /
+// WorkBuddy 国内版 / WorkBuddy 国际版）。
+// 真正的协议适配、登录态、账号池、限流标记都在渠道插件里；这里只做
+// 「协议收口 + 转帧 + 记账」。换号逻辑因此不在这里 —— 插件内部已经闭环，
 // 在外面再重试一次会让同一个请求在两个账号上各花一次配额。
 async function handleChannelRequest(entry, req, res, startTime, isFallback, primaryRef, clientIsAnthropic, clientIsResponses) {
   const rt = channels.getRuntime()
@@ -799,6 +812,10 @@ async function handleChannelRequest(entry, req, res, startTime, isFallback, prim
     openAi.reasoning_effort = modelEffort
     delete openAi.reasoningEffort // 上游只认 snake_case，避免重复字段
   }
+
+  // 模型级上下文档位：面板下拉只列上游声明过的档位，选中的值经这里下发。
+  // 未配置则不干预 —— 渠道插件按自己的默认策略（如 Trae 的 Max 开关）决定。
+  const modelMaxContext = Number(entry.model.maxContext) > 0 ? Number(entry.model.maxContext) : undefined
 
   // 客户端断开即取消上游：渠道包内部会释放该次请求占用的并发额度，
   // 不取消会让用户在界面里点了停止、上游却继续跑完。
@@ -922,7 +939,7 @@ async function handleChannelRequest(entry, req, res, startTime, isFallback, prim
       const writer = channelSse.createStreamWriter(entry.ref)
       collector = writer.collector
 
-      completion = await rt.complete({ model: entry.model.id, openAi }, chunk => {
+      completion = await rt.complete({ model: entry.model.id, openAi, maxContext: modelMaxContext }, chunk => {
         // 有字节就说明上游活着；哪怕这一帧还拼不出完整帧（frames 为空）也撤掉看门狗
         gotChunk = true
         clearStallTimer()
@@ -972,7 +989,7 @@ async function handleChannelRequest(entry, req, res, startTime, isFallback, prim
 
     // 非流式：聚合后一次返回
     collector = channelSse.createCollector(entry.ref)
-    completion = await rt.complete({ model: entry.model.id, openAi }, chunk => {
+    completion = await rt.complete({ model: entry.model.id, openAi, maxContext: modelMaxContext }, chunk => {
       // 同样按「有没有字节」判活：非流式不代表上游可以在首帧上限内一声不吭
       gotChunk = true
       clearStallTimer()
@@ -1349,7 +1366,7 @@ app.post('/v1/messages/count_tokens', async (req, res) => {
     }
   }
 
-  // Channel 通道（渠道包里的另外十家）：同样走真实计数
+  // Channel 通道（账号渠道里的 Trae / Qoder）：同样走真实计数
   for (const entry of chain) {
     if (!models.isChannelProvider(entry.provider)) continue
     // WorkBuddy 已在上面处理过（它的适配器只提供目录，不进 worker 补全）
@@ -1533,7 +1550,7 @@ app.put('/api/providers/:name', (req, res) => {
     return res.status(404).json({ error: `Provider ${name} not found` })
   }
   const update = sanitizeProviderInput(req.body)
-  // WorkBuddy 不再是独立的源类型：它已经是渠道包里的第 11 家，
+  // WorkBuddy 不再是独立的源类型：它是账号渠道里的两家（国内版 / 国际版），
   // 由 server/channels 的目录同步维护（见 migrateWorkbuddyProviders）
   if (update.type === 'workbuddy') {
     return res.status(400).json({ error: 'WorkBuddy 已并入「账号渠道」，不再单独建源' })
@@ -1614,7 +1631,7 @@ app.post('/api/providers/:name', (req, res) => {
     return res.status(409).json({ error: `Provider ${name} already exists` })
   }
   const input = sanitizeProviderInput(req.body)
-  // WorkBuddy 已并入渠道包：新建源只允许「账号渠道」这一种池化形态
+  // WorkBuddy 已并进账号渠道：新建源只允许「账号渠道」这一种池化形态
   if (input.type === 'workbuddy') {
     return res.status(400).json({ error: 'WorkBuddy 已并入「账号渠道」，不再单独建源' })
   }
@@ -2982,7 +2999,7 @@ function channelProviderName() {
 const LEGACY_CHANNEL_NAMES = ['账号渠道', '账号渠道（10 家）', '账号渠道（11 家）', '账号渠道（5 家）']
 
 // 旧形态迁移：WorkBuddy 曾经是独立的 `type: 'workbuddy'` 源（每个区域一个），
-// 现在是渠道包里的第 11 家（两个 provider：workbuddy / workbuddy-global）。
+// 现在并进账号渠道（两个 provider：workbuddy / workbuddy-global）。
 //
 // 迁移必须连模型级设置一起搬（显示名、推理档位），否则用户调过的档位会在升级后
 // 静默失效；路由规则与当前选择里的引用也要改写，否则会指向一个已被删掉的源。
@@ -3078,12 +3095,18 @@ function syncChannelProvider(rows) {
     // 用户把它改成了通用源 —— 那是显式选择，不覆盖
     if (existing && existing.type !== 'channel') return
 
-    const list = (rows || []).map(row => ({
-      id: row.id,
-      displayName: row.name || row.id,
-      ...row.context_window ? { maxContext: row.context_window } : {},
-      ...row.max_tokens ? { maxOutput: row.max_tokens } : {}
-    }))
+    const contextOptionsOf = new Map()
+    const list = (rows || []).map(row => {
+      if (Array.isArray(row.context_options) && row.context_options.length > 0) {
+        contextOptionsOf.set(row.id, row.context_options)
+      }
+      return {
+        id: row.id,
+        displayName: row.name || row.id,
+        ...row.context_window ? { maxContext: row.context_window } : {},
+        ...row.max_tokens ? { maxOutput: row.max_tokens } : {}
+      }
+    })
     // 一个账号都没登录时不建空 Provider：空模型列表会让路由规则指向一个
     // 永远失败的源（与 WorkBuddy 无账号时的行为不同，后者是池驱动、无需目录）
     if (!existing && list.length === 0) return
@@ -3095,11 +3118,19 @@ function syncChannelProvider(rows) {
     }
     const merged = list.map(row => {
       const prev = previous.get(row.id)
+      const contextOptions = contextOptionsOf.get(row.id)
       if (!prev || typeof prev === 'string') return row
+      // 用户在面板里选过的上下文档位要留住，否则每次目录同步都被上游默认值冲掉。
+      // 只认上游声明过的档位：目录改了档位集合后，旧选择自然失效、回落目录值。
+      const pickedContext = Number(prev.maxContext)
+      const keepContext = Number.isFinite(pickedContext) && Array.isArray(contextOptions)
+        ? contextOptions.includes(pickedContext)
+        : false
       return {
         ...row,
         ...prev.displayName ? { displayName: prev.displayName } : {},
-        ...prev.reasoningEffort ? { reasoningEffort: prev.reasoningEffort } : {}
+        ...prev.reasoningEffort ? { reasoningEffort: prev.reasoningEffort } : {},
+        ...keepContext ? { maxContext: pickedContext } : {}
       }
     })
 
@@ -3280,6 +3311,14 @@ app.get('/api/channels/models', async (req, res) => {
   try {
     const rt = channels.getRuntime()
     if (!rt) return res.status(503).json({ ok: false, error: '渠道运行时未初始化' })
+    // WorkBuddy 的上下文档位来自上游目录（contextWindow.supportedLengths），
+    // 目录没加载时只能回落到单档，面板看起来就像「没有档位可选」。
+    // 这里顺带预热一次（内部 1 小时缓存，重复调用不打上游）。
+    if (workbuddy.getRuntime()) {
+      await Promise.all(
+        ['cn', 'global'].map(realm => workbuddy.listUpstreamModels(false, realm).catch(() => null))
+      )
+    }
     res.json({ ok: true, models: await rt.refresh() })
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message })
@@ -3293,6 +3332,137 @@ app.post('/api/channels/refresh', async (req, res) => {
     res.json({ ok: true, models: channels.getRuntime()?.publicModelRows().length ?? 0 })
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message })
+  }
+})
+
+// 只改渠道源里单个模型的推理档位。走专用接口而不是整份 PUT /api/providers，
+// 是为了不把 apiKey 等脱敏字段回写、也不覆盖用户并发改的其它模型。
+// 生效链路：档位存在 config.channels.models[].reasoningEffort，请求时由
+// resolveRef 读出并覆盖 openAi.reasoning_effort（见渠道转发入口）。
+app.put('/api/channels/model-effort', (req, res) => {
+  try {
+    const body = req.body || {}
+    const modelId = typeof body.model === 'string' ? body.model.trim() : ''
+    if (!modelId) return res.status(400).json({ ok: false, error: '缺少模型 ID' })
+    const rawEffort = body.effort
+    const effort = rawEffort === null || rawEffort === undefined || rawEffort === ''
+      ? ''
+      : typeof rawEffort === 'string' ? rawEffort.trim().slice(0, 32) : ''
+    if (typeof rawEffort !== 'string' && rawEffort !== null && rawEffort !== undefined) {
+      return res.status(400).json({ ok: false, error: '档位必须是字符串' })
+    }
+
+    const config = getConfig()
+    const source = config[CHANNEL_PROVIDER_ID]
+    if (!source || source.type !== 'channel') {
+      return res.status(404).json({ ok: false, error: '渠道源不存在' })
+    }
+    const models = Array.isArray(source.models) ? source.models : []
+    let found = false
+    for (let i = 0; i < models.length; i++) {
+      const item = models[i]
+      const id = typeof item === 'string' ? item : item && item.id
+      if (id !== modelId) continue
+      const next = typeof item === 'string' ? { id } : { ...item }
+      if (effort) next.reasoningEffort = effort
+      else delete next.reasoningEffort
+      models[i] = next
+      found = true
+      break
+    }
+    if (!found) return res.status(404).json({ ok: false, error: '渠道模型不存在' })
+
+    source.models = models
+    saveConfig(config)
+    res.json({ ok: true, model: modelId, effort })
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message })
+  }
+})
+
+// 只改渠道源里单个模型的上下文档位。与上一条同理：专用接口、只动这一项。
+// 档位只能取上游声明的值（目录里的 context_options，Trae 是 dev/max，WorkBuddy 是
+// supportedLengths），拒绝手填 —— 填一个上游不认的窗口会直接被上游 400。
+// 生效链路：存在 config.channels.models[].maxContext，请求时由 resolveRef 读出，
+// 经 rt.complete 的 maxContext 下发到插件的 wire 字段（Trae 的 Max 三件套）。
+// WorkBuddy 的上下文窗口不是请求参数，而是本地预防性压缩的预算，读的是
+// 启用清单（server-config.workbuddy.enabledModels），不是渠道源 models.json。
+// 只写 models.json 对它不生效，所以改上下文档位要同步写一份到启用清单。
+function syncWorkbuddyContext(modelId, picked) {
+  const slash = modelId.indexOf('/')
+  if (slash <= 0) return false
+  const provider = modelId.slice(0, slash)
+  const model = modelId.slice(slash + 1)
+  if (provider !== 'workbuddy' && provider !== 'workbuddy-global') return false
+  if (!workbuddy.getRuntime()) return false
+  const realm = provider === 'workbuddy-global' ? 'global' : 'cn'
+  const list = workbuddy.getEnabledModels(realm)
+  if (!list.some(item => item.id === model)) return false
+  const next = list.map(item => (item.id === model ? { ...item, maxContext: picked } : item))
+  const saved = workbuddy.setEnabledModels(next, realm)
+  const serverConfig = engine.getServerConfig()
+  serverConfig.workbuddy = serverConfig.workbuddy || {}
+  if (realm === 'global') serverConfig.workbuddy.enabledModelsGlobal = saved
+  else serverConfig.workbuddy.enabledModels = saved
+  engine.saveServerConfig(serverConfig)
+  return true
+}
+
+app.put('/api/channels/model-context', async (req, res) => {
+  try {
+    const body = req.body || {}
+    const modelId = typeof body.model === 'string' ? body.model.trim() : ''
+    if (!modelId) return res.status(400).json({ ok: false, error: '缺少模型 ID' })
+    const raw = body.maxContext
+    if (raw !== null && raw !== undefined && raw !== '' && !Number.isFinite(Number(raw))) {
+      return res.status(400).json({ ok: false, error: '上下文必须是数字' })
+    }
+    const picked = raw === null || raw === undefined || raw === '' ? null : Number(raw)
+
+    // 上游声明过的档位才收：目录里没有这个模型、或该值不在选项里，一律拒绝
+    const rt = channels.getRuntime()
+    if (picked !== null) {
+      const row = (rt?.publicModelRows() || []).find(each => each.id === modelId)
+      const options = Array.isArray(row?.context_options) ? row.context_options : []
+      if (options.length === 0) {
+        return res.status(400).json({ ok: false, error: '该模型没有可选的上下文档位' })
+      }
+      if (!options.includes(picked)) {
+        return res.status(400).json({
+          ok: false,
+          error: `上下文只能取上游声明的档位：${options.join(' / ')}`,
+          options
+        })
+      }
+    }
+
+    const config = getConfig()
+    const source = config[CHANNEL_PROVIDER_ID]
+    if (!source || source.type !== 'channel') {
+      return res.status(404).json({ ok: false, error: '渠道源不存在' })
+    }
+    const list = Array.isArray(source.models) ? source.models : []
+    let found = false
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      const id = typeof item === 'string' ? item : item && item.id
+      if (id !== modelId) continue
+      const next = typeof item === 'string' ? { id } : { ...item }
+      if (picked === null) delete next.maxContext
+      else next.maxContext = picked
+      list[i] = next
+      found = true
+      break
+    }
+    if (!found) return res.status(404).json({ ok: false, error: '渠道模型不存在' })
+
+    source.models = list
+    saveConfig(config)
+    // WorkBuddy 另有一份真相（启用清单）决定压缩预算，两边都得写，否则面板改了不生效
+    const workbuddySynced = syncWorkbuddyContext(modelId, picked)
+    res.json({ ok: true, model: modelId, maxContext: picked, workbuddySynced })
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message })
   }
 })
 
@@ -3376,7 +3546,7 @@ app.post('/api/channels/rpc', async (req, res) => {
 // 会把「某个模型此刻不可调用」误报成「这个渠道不通」，而用户没有别的手段分辨。
 const TEST_MODEL_CANDIDATES = 3
 
-// 渠道包的模型 id（gemini/x）→ AiRoute 引用（channels/gemini/x）。
+// 渠道模型的 id（trae/x）→ AiRoute 引用（channels/trae/x）。
 // 目录没同步上、或用户把渠道源改名时可能对不上；对不上就不记账，
 // 免得在台账里留下一个配置里根本不存在的孤儿引用。
 function channelModelRef(modelId) {
