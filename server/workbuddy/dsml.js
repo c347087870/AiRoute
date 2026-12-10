@@ -40,6 +40,35 @@ const MARKUP_CLOSE = `</${MARKUP_PIPE}DSML${MARKUP_PIPE} calls>`
 const MARKUP_INVOKE_CLOSE = `</${MARKUP_PIPE}DSML${MARKUP_PIPE} invoke>`
 const MARKUP_PARAM_CLOSE = `</${MARKUP_PIPE}DSML${MARKUP_PIPE} parameter>`
 
+// 整行只有 DSML 闭标签的残片（上游丢了包裹头时，invoke/calls 的闭标签独占一行落进正文，
+// issue #346）。这类行既无法被本层解析，客户端也执行不了，属于该主动剪掉的垃圾。
+// 行内还有别的文字（正文里引述这段语法）时不匹配，原样透出。
+const RE_RESIDUE_LINE = /^\s*<\/[^<>\n]*DSML[^<>\n]*>\s*$/
+
+// residueHoldLen 判断 s 的尾部是否可能是被增量边界截断的闭标签残片，返回需要留到
+// 下一片的字符数：完整闭标签行，或以 '</' 开头还没出现 '>' 的半成品。返回 0 表示
+// 尾部可安全输出。只检查最后一行，避免误 hold 正常正文。
+function residueHoldLen(s) {
+  const nl = s.lastIndexOf('\n')
+  const tail = nl >= 0 ? s.slice(nl + 1) : s
+  const t = tail.trim()
+  if (!t) return 0
+  if (RE_RESIDUE_LINE.test(t) || (t.startsWith('</') && !t.includes('>'))) return tail.length
+  return 0
+}
+
+// stripResidueLines 剪掉整行只有 DSML 闭标签的残片，返回 { text, n }。
+// 不含 DSML 的普通正文原样返回（含换行），保证字节等价。
+function stripResidueLines(s) {
+  if (!s.includes('DSML')) return { text: s, n: 0 }
+  let n = 0
+  const kept = s.split('\n').filter(line => {
+    if (RE_RESIDUE_LINE.test(line)) { n++; return false }
+    return true
+  })
+  return { text: kept.join('\n'), n }
+}
+
 // 全角竖线是正则元字符，构造正则前先转义
 const MARKUP_TAG_PREFIX = escapeRegExp(`<${MARKUP_PIPE}DSML${MARKUP_PIPE}`)
 
@@ -159,10 +188,35 @@ function createMarkupRepair(allowed, allowUnknown) {
   let seen = 0 // 识别到的标记块数（含被拒绝的）
   let rejected = 0 // 识别到但未转换的块数（观测/排障用）
   let converted = 0 // 已还原的调用数（观测用）
+  let pending = '' // 尾部疑似被增量截断的闭标签残片，留到下一片再判
+  let residue = 0 // 已剪掉的整行闭标签残片行数（观测用）
 
   // 修复器是否启用
   function enabled() {
     return !!(names && names.size > 0) || !!allowUnknown
+  }
+
+  // emitPlain 追加一段「确定是正文」的文本：先接上上次 hold 的残片候选，
+  // 把尾部可能是半截闭标签的部分留到下一片，剩下的整行残片直接剪掉。
+  function emitPlain(parts, s) {
+    if (!s) return
+    s = pending + s
+    pending = ''
+    const holdN = residueHoldLen(s)
+    if (holdN > 0) {
+      pending = s.slice(s.length - holdN)
+      s = s.slice(0, s.length - holdN)
+    }
+    const r = stripResidueLines(s)
+    residue += r.n
+    parts.push(r.text)
+  }
+
+  // emitVerbatim 追加一段「属于真实标记」的文本：pending 原样交还，不裁剪
+  // （闭标签此时在标记内部，不是孤儿残片）
+  function emitVerbatim(parts, s) {
+    if (pending) { parts.push(pending); pending = '' }
+    parts.push(s)
   }
 
   // feed 吃进一段正文增量，返回 { text, calls }：text 为应当作为正文透出的部分，
@@ -173,22 +227,22 @@ function createMarkupRepair(allowed, allowUnknown) {
     if (!enabled()) return { text, calls: [] }
     let s = hold + text
     hold = ''
-    let emit = ''
+    const emit = []
     const calls = []
     for (;;) {
       if (!inBlock) {
         const i = markupStartCandidate(s)
         if (i < 0) {
-          emit += s
+          emitPlain(emit, s)
           break
         }
         if (s.length - i < MARKUP_OPEN.length) {
           // 起点被截断在增量边界（上游把标记切成了两片）：留到下一片再判定
-          emit += s.slice(0, i)
+          emitPlain(emit, s.slice(0, i))
           hold = s.slice(i)
           break
         }
-        emit += s.slice(0, i)
+        emitPlain(emit, s.slice(0, i))
         s = s.slice(i + MARKUP_OPEN.length)
         inBlock = true
         continue
@@ -197,8 +251,8 @@ function createMarkupRepair(allowed, allowUnknown) {
       if (k < 0) {
         if (s.length > MARKUP_MAX_BLOCK_BYTES) {
           // 超长未闭合：不是标记，原文回吐并退出块态
-          emit += MARKUP_OPEN
-          emit += s
+          emitVerbatim(emit, MARKUP_OPEN)
+          emitPlain(emit, s)
           inBlock = false
           break
         }
@@ -217,22 +271,27 @@ function createMarkupRepair(allowed, allowUnknown) {
       }
       // 块内不是纯调用（夹带正文 / 工具名不合规 / 参数畸形）：原文回吐，绝不吞字节
       rejected++
-      emit += MARKUP_OPEN
-      emit += inner
-      emit += MARKUP_CLOSE
+      emitVerbatim(emit, MARKUP_OPEN)
+      emitPlain(emit, inner)
+      emitVerbatim(emit, MARKUP_CLOSE)
     }
-    return { text: emit, calls }
+    return { text: emit.join(''), calls }
   }
 
   // flush 在响应流结束时调用：把仍未判定的尾部缓冲原文交还。未闭合的块连同起始
-  // 标记一起回吐——上游发了什么就透出什么
+  // 标记一起回吐——上游发了什么就透出什么。pending 里的半截闭标签在此收尾裁剪。
   function flush() {
     if (!enabled()) return ''
     let out = hold
     if (inBlock) out = MARKUP_OPEN + hold
     hold = ''
     inBlock = false
-    return out
+    // 收尾时 pending 不再 hold（没有下一片了），原样接回后直接裁剪残片
+    out = pending + out
+    pending = ''
+    const r = stripResidueLines(out)
+    residue += r.n
+    return r.text
   }
 
   return {
@@ -241,7 +300,8 @@ function createMarkupRepair(allowed, allowUnknown) {
     flush,
     converted: () => converted,
     seen: () => seen,
-    rejected: () => rejected
+    rejected: () => rejected,
+    residue: () => residue
   }
 }
 
@@ -339,7 +399,12 @@ function repairAggregatedResponse(resp, allowed, allowUnknown) {
     if (!text || !text.includes(MARKUP_PIPE)) continue
     const fed = repair.feed(text)
     const emit = fed.text + repair.flush()
-    if (fed.calls.length === 0) continue
+    if (fed.calls.length === 0) {
+      // 没有可还原的调用，但剪掉了整行闭标签残片（issue #346）：把净化后的正文写回，
+      // 避免两行乱码落到客户端；未剪任何东西时保持原文不动。
+      if (repair.residue() > 0 && emit !== text) msg.content = emit
+      continue
+    }
     msg.content = emit
     msg.tool_calls = markupMessageToolCalls(fed.calls)
     c.finish_reason = 'tool_calls'
