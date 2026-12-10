@@ -30,6 +30,7 @@ const catalogMod = require(path.join(wbDir, 'catalog.js'))
 const modelsdevMod = require(path.join(wbDir, 'modelsdev.js'))
 const usageMod = require(path.join(wbDir, 'usage.js'))
 const credithistMod = require(path.join(wbDir, 'credithist.js'))
+const dsmlMod = require(path.join(wbDir, 'dsml.js'))
 const upstreamMod = require(path.join(__dirname, '..', 'server', 'upstream.js'))
 
 // ===== 迷你测试框架 =====
@@ -1500,6 +1501,25 @@ async function main() {
     const h = headersMod.clientIdentityHeaders(makeAuth('u9'), opts)
     assert.strictEqual(h['X-Client-Version'], '9.9.9')
     assert.ok(headersMod.userAgent(makeAuth('u9'), opts).startsWith('WorkBuddy/9.9.9 '))
+  })
+
+  test('设备稳定头：billing 域与 chat 域同账号同值（上游跨域一致性）', () => {
+    const a = makeAuth('u9')
+    const chat = headersMod.chatHeaders(a, {}, {})
+    const bill = headersMod.billingHeaders(a, {})
+    assert.strictEqual(bill['X-Machine-ID'], chat['X-Machine-ID'], 'billing 缺 X-Machine-ID 或与 chat 不一致')
+    assert.strictEqual(bill['X-Session-ID'], chat['X-Session-ID'], 'billing 缺 X-Session-ID 或与 chat 不一致')
+    assert.ok(bill['X-Machine-ID'] && bill['X-Session-ID'], '设备头不得为空')
+    // 不同账号必须不同，避免跨号串号
+    const bill2 = headersMod.billingHeaders(makeAuth('other-uid'), {})
+    assert.notStrictEqual(bill['X-Machine-ID'], bill2['X-Machine-ID'])
+  })
+
+  test('设备稳定头：无 uid 账号不臆造设备身份', () => {
+    const a = makeAuth('')
+    const bill = headersMod.billingHeaders(a, {})
+    assert.strictEqual(bill['X-Machine-ID'], undefined)
+    assert.strictEqual(bill['X-Session-ID'], undefined)
   })
 
   // ==================== 9. 模块接口完整性 ====================
@@ -4780,6 +4800,73 @@ async function main() {
       log: () => {}
     })
     return { s, client, pool }
+  }
+
+  // ==================== DSML 整行闭标签残片剪除（issue #346）====================
+  {
+    const PIPE = '\uFF5C\uFF5C'
+    const closeInvoke = `</${PIPE}DSML${PIPE} invoke>`
+    const closeCalls = `</${PIPE}DSML${PIPE} calls>`
+    const openCalls = `<${PIPE}DSML${PIPE} calls>`
+    // 用多段喂入模拟上游把标记切在 delta 边界：可选整条/逐字节/错位步长
+    function runRepair(chunks, allowed) {
+      const r = dsmlMod.createMarkupRepair(allowed || new Set(['exec_command']), true)
+      let text = '', calls = []
+      for (const c of chunks) {
+        const f = r.feed(c)
+        text += f.text
+        calls = calls.concat(f.calls)
+      }
+      text += r.flush()
+      return { text, calls, residue: r.residue() }
+    }
+    function chunkings(inp, step) {
+      const byByte = inp.split('')
+      const stepped = []
+      for (let i = 0; i < inp.length; i += step) stepped.push(inp.slice(i, i + step))
+      return [[inp], byByte, stepped]
+    }
+
+    test('DSML 残片：整行闭标签被剪掉，正文与换行保留', () => {
+      const head = '先看仓库结构。\n'
+      const inp = head + closeInvoke + '\n' + closeCalls
+      for (const chunks of chunkings(inp, 7)) {
+        const out = runRepair(chunks)
+        assert.strictEqual(out.text, head, '残片应被剪干净')
+        assert.strictEqual(out.calls.length, 0, '残片不该还原出调用')
+      }
+    })
+
+    test('DSML 残片：真实形态（前导空行）不漏 DSML 字样', () => {
+      const real = '\n' + closeInvoke + '\n' + closeCalls
+      for (const chunks of chunkings(real, 5)) {
+        assert.ok(!runRepair(chunks).text.includes('DSML'), '真实形态残片没剪干净')
+      }
+    })
+
+    test('DSML 残片：正文中间引述闭标签时逐字节透传，不改写', () => {
+      const prose = `收尾写成 ${closeCalls} 就可以了，别改。`
+      for (const chunks of chunkings(prose, 5)) {
+        assert.strictEqual(runRepair(chunks).text, prose, '正文中间的标记不得改写')
+      }
+    })
+
+    test('DSML 残片：完整调用块不受影响，仍还原成 tool_calls', () => {
+      const block = `${openCalls}\n<${PIPE}DSML${PIPE} invoke name="exec_command">\n<${PIPE}DSML${PIPE} parameter name="cmd" string="true">ls</${PIPE}DSML${PIPE} parameter>\n${closeInvoke}\n${closeCalls}`
+      const out = runRepair([block])
+      assert.strictEqual(out.calls.length, 1, '完整块应还原出 1 个调用')
+      assert.strictEqual(out.calls[0].name, 'exec_command')
+      assert.ok(!out.text.includes('DSML'), '转换后正文不应残留标记')
+    })
+
+    test('DSML 残片：计数正确（Feed 剪 1 行、Flush 剪 1 行）', () => {
+      // 末行闭标签在 Feed 时被 hold 成 pending，Flush 收尾才剪（与 Go 原版一致）
+      const r = dsmlMod.createMarkupRepair(new Set(['x']), true)
+      r.feed(closeInvoke + '\n' + closeCalls)
+      assert.strictEqual(r.residue(), 1, 'Feed 后应剪掉 1 行（末行 hold 到 Flush）')
+      assert.strictEqual(r.flush(), '', 'Flush 后不该有残留')
+      assert.strictEqual(r.residue(), 2, 'Flush 后累计应剪掉 2 行')
+    })
   }
 
   // ==================== 汇总 ====================

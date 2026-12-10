@@ -291,7 +291,14 @@ function billingHeaders(account, opts = {}) {
   if (ua) headers['User-Agent'] = ua
 
   const uid = account?.uid || ''
-  if (uid) headers['X-User-Id'] = uid
+  if (uid) {
+    headers['X-User-Id'] = uid
+    // billing 域不走 commonHeaders，此前缺这两个设备头：同一 token 在 chat 带
+    // 「设备A」、在 billing 呈「无设备身份」，上游一致性风控会判为可疑。
+    // 与 chat 共用同一套派生值，保持同一账号跨域设备身份稳定（与官方 5.12.x 一致）。
+    headers['X-Machine-ID'] = deriveAccountStableID(uid, 'machine')
+    headers['X-Session-ID'] = deriveAccountStableID(uid, 'session')
+  }
   const enterpriseId = account?.enterpriseId || ''
   if (enterpriseId) {
     headers['X-Enterprise-Id'] = enterpriseId
