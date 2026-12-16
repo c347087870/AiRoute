@@ -27,6 +27,7 @@ const BUILTIN_PROVIDERS = {
     impl: 'server/channels/plugins/qoder/provider.js',
     providers: ['qoder', 'qodercn'],
   },
+  doubao: { file: 'server/channels/plugins/doubao/index.js', impl: 'server/channels/plugins/doubao/provider.js' },
 }
 const RUNTIME_PROVIDERS = [
   'workbuddy',
@@ -42,6 +43,7 @@ const DISPLAY_NAMES = {
   trae: 'Trae',
   qoder: 'Qoder 国际版',
   qodercn: 'Qoder 国内版',
+  doubao: '豆包工作',
 }
 
 const failures = []
@@ -119,7 +121,7 @@ check('CLI 登录清单', () => {
   const match = cli.match(/const PROVIDERS = \[([^\]]+)\]/)
   if (!match) throw new Error('channels-login.js 里找不到 PROVIDERS')
   const declared = match[1].split(',').map(item => item.trim().replace(/['"]/g, '')).filter(Boolean)
-  const expected = ['trae', 'qoder', 'qodercn']
+  const expected = ['trae', 'qoder', 'qodercn', 'doubao']
   const missing = expected.filter(provider => !declared.includes(provider))
   if (missing.length > 0) throw new Error(`缺：${missing.join('、')}`)
   const stale = declared.filter(provider => !RUNTIME_PROVIDERS.includes(provider))

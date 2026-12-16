@@ -564,14 +564,15 @@ const wbLogoUrl = assetUrl('brand-workbuddy.svg')
 const PROVIDERS = [
   { id: 'trae', name: 'Trae', option: 'Trae', region: '', logo: assetUrl('brand-trae.png'), logoBg: '#00BFA6' },
   { id: 'qoder', name: 'Qoder 国际版', option: 'Qoder 国际版', region: '国际版', logo: assetUrl('brand-qoder.svg'), logoBg: '#615CED' },
-  { id: 'qodercn', name: 'Qoder 国内版', option: 'Qoder 国内版', region: '国内版', logo: assetUrl('brand-qoder.svg'), logoBg: '#7A6CF0' }
+  { id: 'qodercn', name: 'Qoder 国内版', option: 'Qoder 国内版', region: '国内版', logo: assetUrl('brand-qoder.svg'), logoBg: '#7A6CF0' },
+  { id: 'doubao', name: '豆包工作', option: '豆包工作', region: '', logo: null, logoBg: '#2E7CF6' }
 ]
 
 // 有「新手任务 / 登录奖励」端点的渠道。当前三家都没有这种端点
 const ONBOARDING_PROVIDERS = []
 // 有签到（每日领取）端点的渠道：Trae 走 checkin_credits；Qoder 两家走活动平台
 // （campaigns → claim），接口不存在时插件内部回落旧签到 —— 所以两家都该画按钮
-const CLAIM_PROVIDERS = ['trae', 'qoder', 'qodercn']
+const CLAIM_PROVIDERS = ['trae', 'qoder', 'qodercn', 'doubao']
 
 // ── 渠道设置（内页）──
 //
@@ -582,17 +583,17 @@ const CHANNEL_SETTINGS_FIELDS = [
   // 传输层：每家独立，避免「调 Trae 把 Qoder 的首帧也改了」
   {
     key: 'firstChunkTimeoutMs', label: '首帧上限', unit: '秒', type: 'number',
-    min: 10, max: 900, step: 10, scale: 1000, default: 120000, scopes: ['trae', 'qoder', 'qodercn'],
+    min: 10, max: 900, step: 10, scale: 1000, default: 120000, scopes: ['trae', 'qoder', 'qodercn', 'doubao'],
     hint: '上游多久一个字都不回就判卡住。思考型模型首字实测 40~70 秒，别设太小',
   },
   {
     key: 'earlyHeadersMs', label: '先发响应头', unit: '秒（0=关）', type: 'number',
-    min: 0, max: 60, step: 1, scale: 1000, default: 3000, scopes: ['trae', 'qoder', 'qodercn'],
+    min: 0, max: 60, step: 1, scale: 1000, default: 3000, scopes: ['trae', 'qoder', 'qodercn', 'doubao'],
     hint: '超过这个时间还没有内容，就先发出 200 + 心跳，避免客户端自己等超时。太早会吃掉 401/429 的状态码',
   },
   {
     key: 'heartbeatMs', label: '空闲心跳', unit: '秒（0=关）', type: 'number',
-    min: 0, max: 60, step: 1, scale: 1000, default: 5000, scopes: ['trae', 'qoder', 'qodercn'],
+    min: 0, max: 60, step: 1, scale: 1000, default: 5000, scopes: ['trae', 'qoder', 'qodercn', 'doubao'],
     hint: '长思考期间每隔多久发一次 SSE 注释帧，防止中间层掐断连接',
   },
   {
@@ -602,7 +603,7 @@ const CHANNEL_SETTINGS_FIELDS = [
   },
   {
     key: 'maxConcurrency', label: '单号并发', unit: '个（0=不限）', type: 'number',
-    min: 0, max: 16, step: 1, default: 1, scopes: ['trae', 'qoder', 'qodercn'],
+    min: 0, max: 16, step: 1, default: 1, scopes: ['trae', 'qoder', 'qodercn', 'doubao'],
     hint: '同一个账号同时允许几个在途请求。上游对单号并发敏感，默认 1',
   },
   {
@@ -620,17 +621,17 @@ const CHANNEL_SETTINGS_FIELDS = [
   },
   // ── 自动维护（后端 server/channels/auto-tasks.js）──
   {
-    key: 'autoCheckin', label: '自动签到', unit: '', type: 'bool', default: true, scopes: ['trae', 'qodercn'],
+    key: 'autoCheckin', label: '自动签到', unit: '', type: 'bool', default: true, scopes: ['trae', 'qodercn', 'doubao'],
     hint: '每天到点自动签一次；本机没开机时会在下次启动后补签。Qoder 国际版没有稳定的每日窗口，仍走手动',
   },
   {
     key: 'autoCheckinHour', label: '签到时点', unit: '点', type: 'number',
-    min: 0, max: 23, step: 1, default: 10, scopes: ['trae', 'qodercn'],
+    min: 0, max: 23, step: 1, default: 10, scopes: ['trae', 'qodercn', 'doubao'],
     hint: 'Qoder 国内版每天 10:00（UTC+8）刷新领取窗口，默认设在 10 点之后',
   },
   {
     key: 'balanceRefreshMinutes', label: '积分刷新', unit: '分钟（0=关）', type: 'number',
-    min: 0, max: 1440, step: 5, default: 30, scopes: ['trae', 'qoder', 'qodercn'],
+    min: 0, max: 1440, step: 5, default: 30, scopes: ['trae', 'qoder', 'qodercn', 'doubao'],
     hint: '后台定期刷新每个账号的积分余额；0 表示只在打开页面或手动点「刷新积分」时查',
   },
   // ── Trae 中转 ──
@@ -1536,15 +1537,21 @@ async function startLogin(p) {
   try {
     const payload = { provider: p.id }
     const started = await channelsRpc('account.create', payload)
-    login.value = { provider: p.id, accountId: started.accountId, url: started.loginUrl, message: '' }
-    // 渠道包已经起好本地回调页/授权页，这里直接交给系统浏览器；
-    // 没打开的话用户还能用下面那块里的「打开授权链接」按钮
-    openInBrowser(started.loginUrl)
-    try {
-      await navigator.clipboard.writeText(started.loginUrl)
-      login.value.message = '授权链接已复制，浏览器没自动打开时可手动粘贴'
-    } catch {
-      /* 剪贴板不可用就忽略，URL 在下面一块里可选中复制 */
+    login.value = { provider: p.id, accountId: started.accountId, url: started.loginUrl || '', message: '' }
+    if (started.loginUrl) {
+      // 渠道包已经起好本地回调页/授权页，这里直接交给系统浏览器；
+      // 没打开的话用户还能用下面那块里的「打开授权链接」按钮
+      openInBrowser(started.loginUrl)
+      try {
+        await navigator.clipboard.writeText(started.loginUrl)
+        login.value.message = '授权链接已复制，浏览器没自动打开时可手动粘贴'
+      } catch {
+        /* 剪贴板不可用就忽略，URL 在下面一块里可选中复制 */
+      }
+    } else {
+      // 豆包这类登录窗口由插件自己开的渠道：没有授权链接可打开，
+      // 绝不能再把用户送去系统默认浏览器，否则登录态落在另一个容器里读不到
+      login.value.message = '已打开专用 Chrome 窗口，请在该窗口完成登录；没弹出就重新点一次登录'
     }
     startPolling()
     // 渠道包在发起登录时就登记了占位账号，刷新一下让用户看到「这一行在等授权」

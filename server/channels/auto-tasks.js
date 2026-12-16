@@ -22,7 +22,7 @@ const TICK_MS = 60 * 1000
 const FIRST_TICK_DELAY_MS = 15 * 1000
 const CHECKIN_RETRY_MS = 30 * 60 * 1000
 const CHECKIN_MAX_ATTEMPTS = 3
-const AUTO_CHECKIN_PROVIDERS = ['trae', 'qodercn']
+const AUTO_CHECKIN_PROVIDERS = ['trae', 'qodercn', 'doubao']
 const DEFAULT_CHECKIN_HOUR = 10
 const DEFAULT_BALANCE_MINUTES = 30
 // 到点后再等 5 分钟：Qoder 的活动窗口在 10:00 整点切换，服务端发布新活动可能

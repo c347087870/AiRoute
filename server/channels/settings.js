@@ -15,7 +15,7 @@ const path = require('path')
 
 const FILE = 'channel-settings.json'
 // 可以在卡片里单独配置的渠道（与内置插件一致）
-const PROVIDERS = ['trae', 'qoder', 'qodercn']
+const PROVIDERS = ['trae', 'qoder', 'qodercn', 'doubao']
 
 const DEFAULTS = {
   // 首帧上限（毫秒）：上游一个字节都没给就判卡住。默认 120 秒 ——

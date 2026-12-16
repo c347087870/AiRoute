@@ -10,10 +10,10 @@
     <div class="auth-block-title">
       <slot name="title">{{ title }}</slot>
     </div>
-    <div class="auth-block-url" :title="url">{{ url }}</div>
+    <div v-if="url" class="auth-block-url" :title="url">{{ url }}</div>
     <div class="auth-block-actions">
-      <AppButton variant="primary" @click="openInBrowser">打开授权链接</AppButton>
-      <AppButton variant="secondary" @click="copyUrl">复制链接</AppButton>
+      <AppButton v-if="url" variant="primary" @click="openInBrowser">打开授权链接</AppButton>
+      <AppButton v-if="url" variant="secondary" @click="copyUrl">复制链接</AppButton>
       <AppButton variant="secondary" @click="$emit('cancel')">{{ cancelText }}</AppButton>
     </div>
     <div class="auth-block-status">
