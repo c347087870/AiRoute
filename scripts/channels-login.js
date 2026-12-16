@@ -11,7 +11,7 @@ const fs = require('fs')
 const paths = require('../server/paths')
 
 // 自有渠道（WorkBuddy 两区走 /api/workbuddy/*，不在这里）
-const PROVIDERS = ['trae', 'qoder', 'qodercn']
+const PROVIDERS = ['trae', 'qoder', 'qodercn', 'doubao']
 
 function resolveBase() {
   if (process.env.AIROUTE_PORT) return `http://127.0.0.1:${process.env.AIROUTE_PORT}`

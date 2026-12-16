@@ -54,7 +54,7 @@ async function main() {
     const host = createPluginHost({ dataDir: dir, logger: silent })
     const info = host.load()
     assert.equal(info.failures.length, 0, `不该有加载失败：${JSON.stringify(info.failures)}`)
-    assert.deepEqual(host.providers().sort(), ['qoder', 'qodercn', 'trae'])
+    assert.deepEqual(host.providers().sort(), ['doubao', 'qoder', 'qodercn', 'trae'])
     for (const plugin of info.plugins) assert.equal(plugin.builtin, true)
     const Trae = info.plugins.find(p => p.id === 'trae')
     assert.deepEqual(Trae.providers, ['trae'])
@@ -62,6 +62,9 @@ async function main() {
     const qoder = info.plugins.find(p => p.id === 'qoder')
     assert.deepEqual(qoder.providers.sort(), ['qoder', 'qodercn'], '一个包两个 provider')
     assert.deepEqual(qoder.checkinProviders, ['qoder', 'qodercn'], 'Qoder 每日领取走活动平台（接口缺失时插件内部回落旧签到）')
+    const doubao = info.plugins.find(p => p.id === 'doubao')
+    assert.deepEqual(doubao.providers, ['doubao'])
+    assert.deepEqual(doubao.checkinProviders, ['doubao'], '豆包工作有签到端点')
     await host.shutdown()
   })
 
@@ -72,7 +75,7 @@ async function main() {
     host.load()
     host.store.setEnabled('trae', false)
     host.load()
-    assert.deepEqual(host.providers().sort(), ['qoder', 'qodercn'])
+    assert.deepEqual(host.providers().sort(), ['doubao', 'qoder', 'qodercn'])
     // 停用不是「损坏」：ownerOf 应当回落成 unknown，而不是报加载失败
     assert.equal(host.ownerOf('trae').kind, 'unknown')
     assert.equal(host.ownerOf('qoder').kind, 'ready')
@@ -209,10 +212,11 @@ async function main() {
     }))
     const store = createPluginStore({ dataDir: dir, logger: silent })
     const ids = store.list().map(item => item.id).sort()
-    assert.deepEqual(ids, ['qoder', 'trae'])
+    assert.deepEqual(ids, ['doubao', 'qoder', 'trae'])
     // 补齐的那家不该顺手把用户对 Trae 的停用改回来
     assert.equal(store.get('trae').enabled, false)
     assert.equal(store.get('qoder').enabled, true)
+    assert.equal(store.get('doubao').enabled, true)
   })
 
   // ⑨ 签到状态：Trae 的账号行要报出「今天签过没」

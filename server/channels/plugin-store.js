@@ -18,6 +18,7 @@ const path = require('path')
 const BUILTIN_PLUGINS = [
   { id: 'trae', path: 'plugins/trae', builtin: true },
   { id: 'qoder', path: 'plugins/qoder', builtin: true },
+  { id: 'doubao', path: 'plugins/doubao', builtin: true },
 ]
 
 // 清单文件缺省内容：内置插件全部启用（新装用户与老用户升级后的行为一致）
