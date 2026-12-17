@@ -28,9 +28,12 @@ const CREDENTIAL_PREFIX = 'TRAE'
 const MAX_ROTATE = 4
 // 同号重试的等待上限：重试表里 503 最长 40s，别让调用方等到天荒地老
 const MAX_SAME_KEY_RETRY = 3
-// 额度耗尽后的冷却终点由 protocol.nextQuotaReset 给出（次日 04:00），
-// 真限流用 Retry-After/60s —— 不再共用一个固定一小时的窗口。
-const RATE_LIMIT_FALLBACK_MS = 60 * 1000
+// 限流重置时间的本地兜底（1 小时），对齐 channel-pack 的 TRAE_RATE_LIMIT_FALLBACK_MS。
+// 额度耗尽后的冷却终点仍由 protocol.nextQuotaReset 给出（次日 04:00）。
+const RATE_LIMIT_FALLBACK_MS = 60 * 60 * 1000
+// 4011 是上游按设备号判的假限流：换一个随机 16 位设备号重试（实测约 1/3 能过）。
+// 单个请求最多换 20 次，连续失败概率约万分之三，全失败才走原来的模型级限流路径。
+const MAX_DEVICE_SWITCHES = 20
 // 积分为零的账号在多长时间内可信（快照陈旧时 fail-open，别把好号误杀）
 const CREDITS_FRESH_MS = 24 * 3600 * 1000
 
@@ -92,6 +95,9 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
   // 账号冷却：uid → { kind, until }。kind 决定语义：
   //   quota = 额度耗尽（冷却到次日 04:00）/ rate = 真限流（Retry-After 或 60s）
   const cooldowns = new Map()
+  // 账号×模型软限流：`uid\0model` → until。4011 / 429 只说明这个账号在这个模型上被限流，
+  // 同一账号换别的模型仍可用；按账号冷却会把整个渠道一起打死
+  const modelRateLimits = new Map()
   // 熔断：uid → { failures, level, openUntil }。连续失败才熔断，成功一次清零
   const breakers = new Map()
   // 单号在途数：uid → 数量（配合设置里的 maxConcurrency 做闸门）
@@ -138,6 +144,21 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
 
   function noteCooldown(uid, kind, ms) {
     cooldowns.set(uid, { kind, until: Date.now() + Math.max(1000, ms) })
+  }
+
+  function modelRateLimitOf(uid, model, now = Date.now()) {
+    const key = `${uid}\0${model}`
+    const entry = modelRateLimits.get(key)
+    if (!entry) return undefined
+    if (entry.until <= now) {
+      modelRateLimits.delete(key)
+      return undefined
+    }
+    return entry
+  }
+
+  function noteModelRateLimit(uid, model, ms) {
+    modelRateLimits.set(`${uid}\0${model}`, { until: Date.now() + Math.max(1000, ms) })
   }
 
   function breakerOf(uid, now = Date.now()) {
@@ -495,13 +516,14 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
   }
 
   // 候选账号：停用 / 冷却 / 熔断 / 已在 tried 里的都不参与；余额快照为零的也跳过
-  function candidateEntries(tried = new Set()) {
+  function candidateEntries(tried = new Set(), model = '') {
     const now = Date.now()
     const out = []
     for (const entry of listAccounts()) {
       if (entry.enabled === false) continue
       if (tried.has(entry.uid)) continue
       if (cooldownOf(entry.uid, now)) continue
+      if (model && modelRateLimitOf(entry.uid, model, now)) continue
       if (breakerOf(entry.uid, now)) continue
       if (!creditsUsable(entry)) continue
       const credential = accounts.getCredential(dataDir, 'trae', entry.uid)
@@ -533,8 +555,8 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     return out
   }
 
-  function pickCandidate(tried, stickyUid) {
-    const list = candidateEntries(tried)
+  function pickCandidate(tried, stickyUid, model) {
+    const list = candidateEntries(tried, model)
     if (list.length === 0) return undefined
     // 粘性优先：同一段对话固定落同一账号（缓存命中 + 上游会话一致性）
     if (stickyUid) {
@@ -900,7 +922,7 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     let lastError
 
     while (tried.size < MAX_ROTATE) {
-      const candidate = pickCandidate(tried, stickyUidFor(stickyKey))
+      const candidate = pickCandidate(tried, stickyUidFor(stickyKey), bare)
       if (!candidate) break
       tried.add(candidate.uid)
       enterInflight(candidate.uid)
@@ -927,6 +949,7 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
 
         let attempt = 0
         let switched = false
+        let deviceSwitches = 0
         while (!switched) {
           // 首字超时：只覆盖「建连 → 第一块字节」。拿到首字立刻撤掉计时器，
           // 之后的长生成交给调用方的 signal 控制（模型想很久是正常的）
@@ -982,12 +1005,14 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
               }
               if (decision.action === protocol.RETRY.SWITCH) {
                 // 只有上游/网络侧的失败才计入熔断：积分耗尽、账号受限是「这个号没额度」，
-                // 不是「这个号坏了」，冷却已经覆盖，再熔断会白白缩小可用池
-                if (response.status === 429 || response.status >= 500) noteFailure(candidate.uid)
+                // 不是「这个号坏了」，冷却已经覆盖，再熔断会白白缩小可用池。
+                // 429 同样只是限流（上面按账号×模型记），一次巡检试三个模型就会被
+                // 连续记败三次熔断 30 分钟，不能当账号故障。
+                if (response.status >= 500) noteFailure(candidate.uid)
                 if (protocol.isCreditExhaustedError(text)) {
                   noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
                 } else if (response.status === 429) {
-                  noteCooldown(candidate.uid, 'rate', Math.max(decision.delayMs, RATE_LIMIT_FALLBACK_MS))
+                  noteModelRateLimit(candidate.uid, bare, Math.max(decision.delayMs, RATE_LIMIT_FALLBACK_MS))
                 }
                 switched = true
                 continue
@@ -1014,6 +1039,11 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             noteModelSuccess(bare)
             rememberSticky(stickyKey, candidate.uid)
             noteAccountSuccess(candidate.uid)
+            // 只有试成功的设备号才落盘：失败候选不写凭据，避免每次 4011 都做一次磁盘写。
+            if (deviceSwitches > 0) {
+              accounts.setCredential(dataDir, 'trae', candidate.uid, credential)
+              logger.info?.(`[Trae] ${candidate.uid} ${bare} 4011 自愈成功（更换设备号 ${deviceSwitches} 次）`)
+            }
             return result
           } catch (error) {
             if (signal?.aborted) throw error
@@ -1031,7 +1061,23 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             // 流内可换号错误：只有**还没吐内容**时才换号（吐了一半重放会重复计费）
             const rotatable = error instanceof TraeError && protocol.ROTATABLE_STREAM_ERRORS.has(Number(error.code))
             if (rotatable) {
-              noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
+              // 4011 多数是上游按 X-Device-Id 判的假限流，不是账号或模型真限流：
+              // 换一个全新的设备号重试同账号，成功的设备号随凭据落盘，后续继续用。
+              if (Number(error.code) === 4011 && deviceSwitches < MAX_DEVICE_SWITCHES) {
+                let nextDeviceId = protocol.generateDeviceId()
+                while (nextDeviceId === (credential.chat_device_id || credential.device_id)) nextDeviceId = protocol.generateDeviceId()
+                deviceSwitches++
+                credential = { ...credential, chat_device_id: nextDeviceId }
+                lastError = error
+                continue
+              }
+              // 4011 是频率超限（soft-rate），只限这个账号在这个模型上；1005/4008 才是
+              // 额度/权益耗尽，冷却到次日 04:00。之前一律按账号 quota 冷却，一个 4011
+              // 就让整个账号歇到第二天，后续请求全部秒回「账号都在…受限」。
+              if (Number(error.code) === 4011) {
+                logger.warn?.(`[Trae] ${candidate.uid} ${bare} 换设备号 ${deviceSwitches} 次仍 4011，暂停该模型 1 小时`)
+                noteModelRateLimit(candidate.uid, bare, RATE_LIMIT_FALLBACK_MS)
+              } else noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
               lastError = error
               switched = true
               continue
@@ -1340,6 +1386,7 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     breakers.clear()
     inflight.clear()
     modelCooldowns.clear()
+    modelRateLimits.clear()
     sticky.clear()
     usageStats.clear()
   }

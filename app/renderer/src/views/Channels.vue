@@ -438,6 +438,10 @@
 
       <div class="card ch-models-card">
         <div class="ch-toolbar">
+          <AppButton variant="secondary" :disabled="modelSweepBusy" title="逐个真实调用已开启的渠道模型，调不通的从模型目录里隐藏；启动时也会自动跑一次" @click="sweepChannelModels">
+            {{ modelSweepBusy ? '巡检中…' : '刷新可用模型' }}
+          </AppButton>
+          <span v-if="modelSweepSummary" class="text-muted">{{ modelSweepSummary }}</span>
           <!-- 搜索框已提到「模型」页顶部（页面级），这里不再放第二个：
                同一页两个输入框会让人不知道该用哪个 -->
           <!-- 「清除标记」已移除：批量清空测试结论会把每一格「多早测的、因为什么挂的」
@@ -462,6 +466,8 @@
               {{ group.models.length }} 个，已开启 <span class="ch-ok">{{ group.enabledCount }}</span>，已关闭 {{ group.disabledCount }}<template
                 v-if="group.deadCount"
               >，已失效 {{ group.deadCount }}</template><template
+                v-if="group.unavailableCount"
+              >，不可用 <span class="ch-bad">{{ group.unavailableCount }}</span></template><template
                 v-if="group.offlineCount"
               >，已失活 <span class="ch-bad">{{ group.offlineCount }}</span></template>
             </span>
@@ -502,6 +508,7 @@
               <span v-if="Number.isFinite(m.creditRate)" class="ch-tag" title="积分价签（仅为相对价格，实际消耗从账号余额差出）">×{{ m.creditRate }}</span>
               <span v-if="m.protocol" class="ch-tag" title="上游 API 协议通道">{{ m.protocol }}</span>
               <span v-if="m.dead" class="ch-tag bad">已失效</span>
+              <span v-if="m.unavailable" class="ch-tag bad" :title="`可用性巡检时真实调用失败：${m.unavailableReason || '未知原因'}`">不可用</span>
               <!-- 失活：点标签恢复（外层按钮的点击是开关模型，必须 stop） -->
               <span
                 v-if="isOfflineModel(group.id, m)"
@@ -533,7 +540,7 @@ import { slotsOf } from '../utils/channel-links.js'
 import { assetUrl } from '../utils/assets.js'
 import { usePageActions } from '../composables/usePageActions.js'
 import { usePolling } from '../composables/usePolling.js'
-import { channelsStatus, channelsRefresh, channelsRpc, channelsTest, getModelHealth, auditModelHealth, reviveModel, getAccountHealth, getAutoStrategy, updateAutoStrategy, getChannelSettings, updateChannelSettings } from '../api.js'
+import { channelsStatus, channelsRefresh, channelsSweepModels, channelsRpc, channelsTest, getModelHealth, auditModelHealth, reviveModel, getAccountHealth, getAutoStrategy, updateAutoStrategy, getChannelSettings, updateChannelSettings } from '../api.js'
 import AppButton from '../components/AppButton.vue'
 import OauthAuthBlock from '../components/OauthAuthBlock.vue'
 // WorkBuddy 走独立的一组端点（/api/workbuddy/*），和渠道包 RPC 是两套账号体系。
@@ -1119,6 +1126,8 @@ const VIEW_TABS = [
 const runtimeState = ref('ready')
 const runtimeError = ref('')
 const modelCount = ref(0)
+const modelSweepBusy = ref(false)
+const modelSweepSummary = ref('')
 // provider id → { models:{total,disabled}, accounts:{total,enabled}, closed }
 const statuses = ref({})
 // 全部渠道账号摊平后的一份（按 provider 分组展示，但只发一轮请求）
@@ -1367,6 +1376,24 @@ async function loadModels() {
     modelsByProvider.value = { ...modelsByProvider.value, ...wbModelRows.value }
   } finally {
     modelsLoading.value = false
+  }
+}
+
+// 可用性巡检：逐个真实调用已开启的模型，调不通的服务端会从模型目录里隐藏
+async function sweepChannelModels() {
+  if (modelSweepBusy.value) return
+  modelSweepBusy.value = true
+  try {
+    const result = await channelsSweepModels()
+    modelSweepSummary.value = `已检查 ${result.checked} 个，可用 ${result.available} 个`
+    await loadModels()
+    await loadStatus()
+    if (result.failed?.length) showToast(`可用性巡检完成：${result.checked} 个中 ${result.failed.length} 个调不通已隐藏`, 'info', 6000)
+    else showToast(`可用性巡检完成：${result.checked} 个模型全部可用`)
+  } catch (err) {
+    showToast('可用性巡检失败：' + err.message, 'error', 6000)
+  } finally {
+    modelSweepBusy.value = false
   }
 }
 
@@ -1908,9 +1935,10 @@ function outcomeText(outcome) {
 // 与 /v1/models 的口径必须一致
 function groupCounts(providerId, models) {
   return {
-    enabledCount: models.filter(m => !m.disabled && !m.dead && !isOfflineModel(providerId, m)).length,
+    enabledCount: models.filter(m => !m.disabled && !m.dead && !m.unavailable && !isOfflineModel(providerId, m)).length,
     disabledCount: models.filter(m => m.disabled && !m.dead).length,
     deadCount: models.filter(m => m.dead).length,
+    unavailableCount: models.filter(m => m.unavailable && !m.dead).length,
     offlineCount: models.filter(m => isOfflineModel(providerId, m)).length
   }
 }
@@ -1931,7 +1959,7 @@ const modelGroups = computed(() => MODEL_GROUP_PROVIDERS
 // 判据与 /v1/models 的过滤完全一致，否则这块会和客户端里能选到的列表对不上。
 const enabledModels = computed(() => modelGroups.value.flatMap(group =>
   group.models
-    .filter(m => !m.disabled && !m.dead && !isOfflineModel(group.id, m))
+    .filter(m => !m.disabled && !m.dead && !m.unavailable && !isOfflineModel(group.id, m))
     .map(m => ({ provider: group.id, model: m }))))
 
 // ==================== 模型过滤 ====================

@@ -356,6 +356,71 @@ async function main() {
     }
   })
 
+  await test('聊天设备号：chat_device_id 优先于登录用的 device_id', () => {
+    const chat = protocol.soloHeaders({ access_token: 't', uid: 'u', device_id: 'login-dev', chat_device_id: 'chat-dev' }, true)
+    assert.equal(chat['X-Device-Id'], 'chat-dev')
+    const fallback = protocol.soloHeaders({ access_token: 't', uid: 'u', device_id: 'login-dev' }, true)
+    assert.equal(fallback['X-Device-Id'], 'login-dev')
+  })
+
+  await test('4011 自动换设备号：轮换成功才落盘，下次沿用同一设备号', async () => {
+    const os = require('os')
+    const { createTrae } = require('../server/channels/plugins/trae/provider')
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airoute-trae-device-'))
+    const originalFetch = global.fetch
+    const credential = {
+      access_token: 'token',
+      refresh_token: 'refresh',
+      expires_at: Date.now() + 3600000,
+      uid: 'u1',
+      device_id: '1111111111111111',
+      machine_id: 'machine',
+    }
+    let stored = credential
+    let calls = 0
+    let accepted = ''
+    let provider
+    try {
+      const credentials = {
+        listCredentials: () => [{ uid: 'u1', credential: stored, suffix: 'TEST' }],
+        getCredential: (_d, _p, uid) => uid === 'u1' ? stored : undefined,
+        setCredential: (_d, _p, _uid, value) => { stored = value; return true },
+        accountId: () => 'trae-TEST',
+        accountSuffix: () => 'TEST',
+        randomSuffix: () => 'TEST',
+        removeCredential: () => {},
+      }
+      global.fetch = async (_url, options) => {
+        calls++
+        const id = options.headers['X-Device-Id']
+        if (!accepted) {
+          if (calls < 4) {
+            assert.equal(stored.chat_device_id, undefined, '轮换失败时不应写回凭据')
+            return new Response('event: error\ndata: {"code":4011,"message":"rate limited"}\n\n', { status: 200 })
+          }
+          accepted = id
+        } else {
+          assert.equal(id, accepted, '后续请求应沿用已成功记住的设备号')
+        }
+        return new Response('event: output\ndata: {"response":"hi"}\n\nevent: done\ndata: {"finish_reason":"stop"}\n\n', { status: 200 })
+      }
+      provider = createTrae({ dataDir, logger: {}, credentials, login: {}, settings: {}, versions: {} })
+      const request = { model: 'deepseek-v4.1-flash', openAi: { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] } }
+      await provider.complete(request, () => {})
+      assert.equal(calls, 4)
+      assert.ok(/^\d{16}$/.test(accepted), '新设备号是 16 位数字')
+      assert.equal(stored.chat_device_id, accepted)
+      assert.equal(stored.device_id, credential.device_id, '登录用的 device_id 不改')
+      calls = 0
+      await provider.complete(request, () => {})
+      assert.equal(calls, 1, '下一次请求应直接成功，不再轮换')
+    } finally {
+      global.fetch = originalFetch
+      if (provider) await provider.shutdown()
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
+
   await test('设备画像：与真实运行环境一致，且两处平台口径不打架', async () => {
     // 曾经写死 macOS + Apple，在 Windows 上 soloHeaders 自称 macos、
     // checkinHeaders 又发 windows —— 同一份代码两个身份，是最容易被判异常的特征。

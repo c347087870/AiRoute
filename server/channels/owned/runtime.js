@@ -73,9 +73,11 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
       return {
         disabledModels: parsed.disabledModels && typeof parsed.disabledModels === 'object' ? parsed.disabledModels : {},
         deadModels: parsed.deadModels && typeof parsed.deadModels === 'object' ? parsed.deadModels : {},
+        unavailableModels: parsed.unavailableModels && typeof parsed.unavailableModels === 'object' ? parsed.unavailableModels : {},
+        modelSweepAt: Number.isFinite(parsed.modelSweepAt) ? parsed.modelSweepAt : 0,
       }
     } catch {
-      return { disabledModels: {}, deadModels: {} }
+      return { disabledModels: {}, deadModels: {}, unavailableModels: {}, modelSweepAt: 0 }
     }
   }
 
@@ -116,6 +118,9 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
         // 被关掉的模型不进目录：目录就是「客户端能选到的范围」，
         // 关掉即从 /v1/models 与路由候选里消失（WorkBuddy 那边由启用清单天然同口径）
         if (state.disabledModels[`${provider}/${model.id}`] === true) continue
+        // 可用性巡检判定「实际调用失败」的模型也不进目录：上游目录写着有
+        // 不等于此刻真能调，等下一次巡检成功了会自动放回来
+        if (state.unavailableModels[`${provider}/${model.id}`]) continue
         const row = {
           id: `${provider}/${model.id}`,
           name: model.name,
@@ -388,6 +393,10 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
               name: model.name,
               disabled: state.disabledModels[`${provider}/${model.id}`] === true,
               dead: state.deadModels[`${provider}/${model.id}`] > Date.now(),
+              unavailable: Boolean(state.unavailableModels[`${provider}/${model.id}`]),
+              ...state.unavailableModels[`${provider}/${model.id}`]?.reason
+                ? { unavailableReason: state.unavailableModels[`${provider}/${model.id}`].reason }
+                : {},
               // 面板的「免费」标签与「上游禁用原因」：两者都来自插件目录
               ...model.isFree === true ? { isFree: true } : {},
               // Trae 的「需订阅身份」「限免活动」标记：插件目录原样透传
@@ -460,6 +469,19 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
         delete state.deadModels[String(payload.modelId || payload.model || '')]
         writeState(state)
         return { ok: true }
+      }
+
+      case 'model.applySweep': {
+        // 路由层跑完可用性巡检后写回：`{ 完整模型 id: { reason } }` 只记录
+        // 「实际调用没成功」的模型。不碰 disabledModels —— 用户手动关掉的
+        // 模型保持关闭，巡检不改任何开关。
+        const unavailable = payload?.unavailable && typeof payload.unavailable === 'object' ? payload.unavailable : {}
+        const state = readState()
+        state.unavailableModels = unavailable
+        state.modelSweepAt = Date.now()
+        writeState(state)
+        emitChanged()
+        return { ok: true, unavailable: Object.keys(unavailable).length, at: state.modelSweepAt }
       }
 
       // 单个账号的签到 / 余额。面板的账号行按行给按钮（与 WorkBuddy 的行内

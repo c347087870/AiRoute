@@ -3179,7 +3179,13 @@ function initChannels() {
     .catch(err => console.error('[aiRoute] 渠道初始化失败:', err.message))
 }
 
-initChannels()
+initChannels().then(() => {
+  // 启动后自动跑一轮模型可用性巡检（不阻塞启动）。之后只在用户手动刷新时再跑
+  const timer = setTimeout(() => {
+    runChannelModelSweep().catch(err => console.error('[aiRoute] 渠道模型巡检失败:', err.message))
+  }, 1500)
+  timer.unref?.()
+})
 
 // 导入配置后按新文件重建运行时：WorkBuddy 账号池/调度器与渠道 worker 都只在
 // init 时读盘，不重建的话界面显示新账号、请求却还在用旧池
@@ -3650,6 +3656,82 @@ app.post('/api/channels/test', async (req, res) => {
     }
   }
   res.json({ ok: false, error: tried[tried.length - 1].error, latency: Date.now() - start, tried })
+})
+
+// ── 渠道模型可用性巡检 ──
+//
+// 上游目录说「有」不等于此刻真能调：逐个发一次真实的短对话，调用成功才算可用。
+// 失败的模型写进 unavailableModels（buildRows 据此把它们从 /v1/models 与渠道源
+// models.json 里剔掉），下次巡检成功会自动放回来。只在启动后与用户手动刷新时跑，
+// 不做定时。手动关掉的模型不参与，巡检也不改任何开关。
+const CHANNEL_SWEEP_GAP_MS = 300
+const CHANNEL_SWEEP_TIMEOUT_MS = 60000
+
+let channelSweepPromise = null
+
+async function sweepChannelProvider(rt, provider) {
+  let models = []
+  try {
+    const reply = await rt.rpc({ method: 'model.list', payload: { provider } })
+    if (reply?.ok === true && Array.isArray(reply.value)) models = reply.value
+  } catch { /* 读不到目录：这个渠道这一轮不参与 */ }
+  const candidates = models.filter(model => model && !model.disabled && !model.dead)
+  const failed = []
+  for (let i = 0; i < candidates.length; i++) {
+    const row = candidates[i]
+    if (i > 0) await new Promise(resolve => setTimeout(resolve, CHANNEL_SWEEP_GAP_MS))
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), CHANNEL_SWEEP_TIMEOUT_MS)
+    try {
+      await channelTestCompletion(row.id, controller.signal)
+      // 真调通了：顺手清掉「连续失败」的失活标记（与手动测试同口径）
+      const ref = channelModelRef(row.id)
+      if (ref) modelHealth.noteSuccess(ref)
+    } catch (err) {
+      failed.push({ id: row.id, error: String(err?.message || err).slice(0, 300), code: err?.code })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return { checked: candidates.length, failed, hadUnavailable: models.some(model => model?.unavailable) }
+}
+
+function runChannelModelSweep() {
+  if (channelSweepPromise) return channelSweepPromise
+  channelSweepPromise = (async () => {
+    const rt = channels.getRuntime()
+    if (!rt) return { ok: false, error: '渠道运行时未初始化' }
+    const providers = Array.isArray(rt.providers) ? rt.providers : []
+    const parts = await Promise.all(providers.map(provider => sweepChannelProvider(rt, provider)))
+    const unavailable = {}
+    let checked = 0
+    let hadUnavailable = false
+    for (const part of parts) {
+      checked += part.checked
+      if (part.hadUnavailable) hadUnavailable = true
+      for (const item of part.failed) unavailable[item.id] = { reason: item.error }
+    }
+    // 空目录（新装、没登录账号）不写盘也不做无意义的同步
+    if (checked > 0 || hadUnavailable) {
+      await rt.rpc({ method: 'model.applySweep', payload: { unavailable } })
+      await syncChannelProviderFromRuntime()
+    }
+    const failed = parts.flatMap(part => part.failed)
+    return { ok: true, at: Date.now(), checked, available: checked - failed.length, failed }
+  })().finally(() => { channelSweepPromise = null })
+  return channelSweepPromise
+}
+
+app.post('/api/channels/models/sweep', async (req, res) => {
+  const rt = channels.getRuntime()
+  if (!rt) return res.status(503).json({ ok: false, error: '渠道运行时未初始化' })
+  try {
+    // 手动刷新 = 先重采上游目录（新模型进渠道源），再逐个真实调用判可用
+    await syncChannelProviderFromRuntime()
+    res.json(await runChannelModelSweep())
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message })
+  }
 })
 
 // 兜底错误处理中间件（必须放在所有路由之后）：

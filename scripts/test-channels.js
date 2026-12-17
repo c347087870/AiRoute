@@ -230,6 +230,52 @@ check('Provider 连通性测试走渠道包', async () => {
   assert.equal(body.model, 'gemini/gemini-2.5-pro')
 })
 
+check('模型可用性巡检：实际调用失败的标不可用，关掉的不测，已隐藏的还能恢复', async () => {
+  const realRpc = fakeRuntime.rpc
+  const realComplete = fakeRuntime.complete
+  let applied = null
+  const tested = []
+  fakeRuntime.rpc = async body => {
+    if (body.method === 'model.list') return {
+      ok: true,
+      value: [
+        { id: 'gemini/gemini-2.5-pro', disabled: false, dead: false },
+        { id: 'gemini/bad-model', disabled: false, dead: false },
+        { id: 'gemini/off-model', disabled: true, dead: false },
+        { id: 'gemini/back-model', disabled: false, dead: false, unavailable: true }
+      ]
+    }
+    if (body.method === 'model.applySweep') {
+      applied = body.payload
+      return { ok: true, value: { ok: true } }
+    }
+    return { ok: true, value: { echo: body } }
+  }
+  fakeRuntime.complete = async (request, ...rest) => {
+    tested.push(request.model)
+    if (request.model === 'gemini/bad-model') throw new Error('上游拒调（code=4001）')
+    if (request.model === 'gemini/gemini-2.5-pro') return realComplete(request, ...rest)
+    const [onChunk] = rest
+    onChunk({ type: 'text-delta', text: 'ok' })
+    onChunk({ type: 'finish', reason: { kind: 'stop' } })
+    return { emitted: true }
+  }
+  try {
+    const res = await request('POST', '/api/channels/models/sweep', {})
+    assert.equal(res.status, 200, res.text)
+    const body = JSON.parse(res.text)
+    assert.equal(body.ok, true)
+    assert.equal(body.checked, 3, '只测没被手动关掉的模型')
+    assert.equal(body.available, 2)
+    assert.deepEqual(body.failed.map(item => item.id), ['gemini/bad-model'])
+    assert.deepEqual(tested.sort(), ['gemini/back-model', 'gemini/bad-model', 'gemini/gemini-2.5-pro'])
+    assert.deepEqual(Object.keys(applied.unavailable), ['gemini/bad-model'])
+  } finally {
+    fakeRuntime.rpc = realRpc
+    fakeRuntime.complete = realComplete
+  }
+})
+
 // 上游目录与「此刻真的能调」并不同步：某个模型失败不代表这个源不通。
 // 这里让第一个候选必然失败，验证测试接口会换下一个而不是直接下结论。
 check('连通性测试：首个模型调不通时自动换下一个', async () => {

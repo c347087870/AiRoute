@@ -487,6 +487,11 @@ export function channelsRefresh() {
   return api.post('/api/channels/refresh', {}, { timeout: 120000 }).then(r => r.data)
 }
 
+// 渠道模型可用性巡检：逐个真实调用已开启的模型，调不通的从模型目录里隐藏（启动时也会自动跑）
+export function channelsSweepModels() {
+  return api.post('/api/channels/models/sweep', {}, { timeout: 600000 }).then(r => r.data)
+}
+
 // 渠道运行参数（首帧上限 / 心跳 / 冷却 / 并发 / 选号）。面板「渠道设置」内页读写它，
 // 默认值等于旧版行为，所以读不到也不影响账号页。
 export function getChannelSettings() {
