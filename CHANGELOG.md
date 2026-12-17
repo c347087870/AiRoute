@@ -2,6 +2,26 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.3.0] - 2026-12-17
+
+渠道模型列表只保留此刻真能调通的模型；Trae 的 4011 假限流会自动换设备号恢复，不再把账号冷却到第二天。
+
+### 新增
+
+- **渠道模型可用性巡检**：启动后自动对所有已开启的渠道模型逐个发一次真实短对话，只有调用成功的才留在 `/v1/models` 和渠道源 `models.json`；调不通的记入 `unavailableModels` 并从模型目录隐藏，下次巡检成功自动放回。手动关闭的模型不参与，也不改任何开关
+- **「刷新可用模型」按钮**：渠道「模型」页可手动立即巡检（`POST /api/channels/models/sweep`），显示已检查 / 可用数量；失败模型带「不可用」标签与原因，分组计数也会标出
+
+### 修复
+
+- **Trae 4011「账号都在某模型上受限」**：这是上游按 `X-Device-Id` 判的假限流，不是账号或模型真的没额度。现在收到 4011 会在同账号内自动换随机 16 位设备号重试，最多 20 次；成功通过的设备号写入凭据 `chat_device_id` 并复用，登录用的 `device_id` 保持不动
+- **4011 / 429 不再打死整个账号**：改为按账号×模型记软限流（1 小时），同一账号换别的模型仍可用；429 不再计入账号熔断。1005 / 4008 的额度冷却仍到次日 04:00
+
+### 测试
+
+- `test-channels` 13 → **14** 项：新增模型可用性巡检用例（成功保留、失败隐藏、手动关闭的模型不参与、成功后恢复）
+- `test-trae-relay` 22 → **23** 项：新增「4011 自动换设备号：轮换成功才落盘，下次沿用同一设备号」异步用例
+- 全部套件通过：`test-workbuddy`、`test-update`、`test-channels`、`test-channel-plugins`、`test-channel-auto-tasks`、`test-qoder-optimizations`、`test-trae-credits`、`test-trae-relay` 23、`test-version-sync`、`test-auto-strategy`、`test-model-health`、`test-failure-class`、`test-account-health`、`test-config-io`、`test-token-breakdown`、`verify-channels`，e2e 冒烟 60/60
+
 ## [2.2.7] - 2026-12-16
 
 新增「豆包工作」内置账号渠道，并在面板里把登录窗口的行为讲清楚：豆包由插件自己拉起专用 Chrome 窗口完成登录，不再把用户送去系统默认浏览器。

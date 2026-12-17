@@ -176,6 +176,10 @@ curl -s -XPOST localhost:3000/api/channels/test -H 'content-type: application/js
 - **首字很慢（40~70 秒）但最后成功** → 别急着调小首帧上限：默认 120 秒就是为思考型模型留的，
   客户端先超时的问题由 `earlyHeadersMs`（先发 200 + `: ping`）解决，见「渠道设置」。
 - **TRAE 工具调用变成两条** → 没按 `index` 合并增量帧（已修，见 `provider.js` 的 `consumeSolo`）。
+- **TRAE 报 4011「requests have exceeded the rate limit」** → 不是账号或模型真限流，是上游按
+  `X-Device-Id` 判的假限流。请求内会自动换随机 16 位设备号（最多 20 次），成功值存进凭据的
+  `chat_device_id` 供后续复用；`device_id` 是登录身份别改。看日志 `[Trae] ... 4011 自愈成功`；
+  20 次全失败才会按账号×模型冷却 1 小时。
 
 数据落盘（`<AIROUTE_DATA_DIR>/channels-data/`，dev 模式 = 仓库内 `server/channels-data/`）：
 

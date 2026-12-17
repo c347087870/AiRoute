@@ -236,7 +236,10 @@ function soloHeaders(credential, stream) {
     'Request-Traffic-Type': 'prod',
   }
   if (credential.machine_id) headers['X-Machine-Id'] = credential.machine_id
-  if (credential.device_id) headers['X-Device-Id'] = credential.device_id
+  // 聊天请求的 X-Device-Id 不能复用登录用的 device_id：实测上游会按设备号判 4011。
+  // chat_device_id 是 provider 遇到 4011 后轮换并记账的独立设备号。
+  const deviceId = credential.chat_device_id || credential.device_id
+  if (deviceId) headers['X-Device-Id'] = deviceId
   return headers
 }
 
