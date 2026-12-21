@@ -27,6 +27,7 @@ const configIO = require('./config-io')
 const modelHealth = require('./model-health')
 const modelHealthAudit = require('./model-health-audit')
 const accountHealth = require('./account-health')
+const devDataGuard = require('./dev-data-guard')
 // 「这次失败算谁的」判定（客户端取消 vs 上游卡死），见 server/failure-class.js
 const { isAbortFailure, classifyChannelFailure, stallMessage, CHANNEL_FIRST_CHUNK_TIMEOUT_MS } = require('./failure-class')
 // 自动换模型的预算：单个候选一次超时就是 60 秒级，候选串太长会把「自动切换」
@@ -55,6 +56,9 @@ function clientGone(req, res) {
 }
 
 const app = express()
+
+// 本地源码启动前先确认没有和安装版共用账号池；打包版由 AIROUTE_INSTALL_KIND 跳过
+devDataGuard.assertLocalDataDirIsolated()
 
 // 关闭 Express 指纹头（Claude Code 会因 x-powered-by 误判请求被中间层拦截）
 app.disable('x-powered-by')

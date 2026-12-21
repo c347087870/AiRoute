@@ -2,6 +2,25 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.3.1] - 2026-12-21
+
+WorkBuddy 国内版聊天请求头对齐官方桌面端真机形态，修复多带头导致的会话吊销；补齐边缘 401 与 11133 偶发参数错误的容错。
+
+### 修复
+
+- **CN chat 头对齐官方真机**：国内版 `/v2/chat/completions` 不再发送 `Origin` / `Referer` / `Accept-Language` / `X-Machine-ID` / `X-Session-ID` 五个官方桌面端不发的头（依据 workbuddy2api-panel 5.9.3/5.11.3 真机抓包与 TraeWorkAssistant 018e99b 真机复现）。此前多带这些头会被上游判为「非真实客户端」，首次 200 后整个会话被吊销（`invalid_token` / `Session has been revoked`）、刷新令牌连带作废。国际版头集不动。
+- **边缘网关 HTML 401 不再误伤账号**：APISIX / openresty 返回的 HTML 401 是请求形态被风控拒绝，不是凭证失效，改判软限流（换号重试），不再判为会话失效把健康账号打成终态。
+- **11133 模型参数被拒同号重试一次**：这是上游偶发错误（稍后重放即成功），此前按请求级错误直接抛出。现在同账号重试一次（保住账号级前缀缓存），仍失败才按请求级错误返回；全程不罚号、不换号。
+
+### 调整
+
+- **本地源码运行数据目录隔离**：`dev` / `dev:isolated` 改用仓库下 `.dev-data/`，与安装版 `%APPDATA%\aiRoute\data` 分开，避免本地测试服与安装版共用同一批账号、互相顶掉登录态。启动前自检，检测到共用即退出；确需共用设 `AIROUTE_ALLOW_SHARED_ACCOUNTS=1`。打包版不受影响。
+
+### 测试
+
+- `test-workbuddy` 302 → **305** 项：新增 CN chat 头集、边缘 HTML 401 分类、11133 同号重试用例。
+- `test-channels` 13 → **14** 项；新增 `test-dev-data-guard`（数据目录隔离自检）；全套 16 套件与 e2e 冒烟通过。
+
 ## [2.3.0] - 2026-12-17
 
 渠道模型列表只保留此刻真能调通的模型；Trae 的 4011 假限流会自动换设备号恢复，不再把账号冷却到第二天。

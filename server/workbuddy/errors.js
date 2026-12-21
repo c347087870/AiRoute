@@ -218,6 +218,16 @@ function isWafBlocked(status, body) {
   return !hasEnvelope
 }
 
+// 是否边缘网关（APISIX/openresty）返回的 HTML 401。
+// 参考 smart-open/TraeWorkAssistant 018e99b：这类 401 是请求形态被上游风控拒绝，
+// 不是账号凭证失效；若判成 session_dead 会把健康账号永久禁用。
+function isEdgeHtml401(status, body) {
+  if (status !== 401) return false
+  const s = String(body || '').toLowerCase()
+  return s.includes('openresty') || s.includes('apisix') ||
+    s.includes('<html') || s.includes('authorization required')
+}
+
 // 是否模型级 429 限流：
 //   · 6004 恒定模型级；
 //   · 6000 只有带「切换其他模型」文案时才是模型级（不带该文案的 6000 语义未知，
@@ -272,6 +282,9 @@ function classify(status, body) {
   if (status === 402) return ERR_KIND.HARD_CREDIT
   // 2. session 失效（须先于 429：401+12153 混排 rate limit 文案仍属 session 失效）
   if (SESSION_DEAD_MARKERS.some(m => raw.includes(m))) return ERR_KIND.SESSION_DEAD
+  // 2.1 边缘网关 HTML 401：请求形态被风控拒绝，非凭证失效 → 软限流（换号重试），
+  //     绝不能判 session_dead 把健康账号打成终态（TWA 018e99b 真机复现）
+  if (isEdgeHtml401(status, raw)) return ERR_KIND.SOFT_RATE
   // 3. 通道校验失败 / 账号被限制（11-128 与 11140 的 msg 同为 "request illegal"，
   //    必须按业务码分流，且都须先于 429 与 4xx 兜底）：
   //      - 11-128 = 通道校验失败（上游认为请求不是官方客户端发出）→ 账号健康，不罚号
@@ -308,6 +321,8 @@ function classify(status, body) {
   if (status >= 400) {
     if (CONTENT_BLOCKED_MARKERS.some(m => lower.includes(m))) return ERR_KIND.CONTENT_BLOCKED
     if (raw.includes(BAD_PARAMS_MARKER_MSG) || raw.includes(BAD_PARAMS_MARKER_CODE)) return ERR_KIND.BAD_PARAMS
+    // 11133 model_param_invalid：模型侧参数被拒，属请求级（换号同样被拒）→ 不罚号
+    if (isModelParamInvalid(raw)) return ERR_KIND.BAD_PARAMS
     return ERR_KIND.CLIENT
   }
   // 15. 成功
