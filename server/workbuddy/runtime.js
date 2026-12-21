@@ -697,6 +697,9 @@ async function forwardChat(opts) {
   let truncationRetries = C.TRUNCATION_RETRY.maxAttempts
   // 空响应重试要放行失败账号（否则换号会退化成对同一账号空转）
   let allowRetriedUID = false
+  // 11133 model_param_invalid 同号重试：只重试一次，钉住上次那个号
+  let paramInvalidRetried = false
+  let paramInvalidUID = ''
 
   // 换号次数 = 常规轮转上限 + 截断/超长两种额外重试（各自独立计数）
   const maxAttempts = C.MAX_ROTATE + C.TRUNCATION_RETRY.maxAttempts + 1
@@ -709,7 +712,12 @@ async function forwardChat(opts) {
     const relaxTried = allowRetriedUID
     allowRetriedUID = false
     let auth = null
-    if (stickyUID && !tried.has(stickyUID)) auth = r.pool.pickByUID(stickyUID, model, null, pickRealm)
+    // 11133 同号重试：钉住上次那个号（保住账号级前缀缓存，不换号）
+    if (paramInvalidUID) {
+      auth = r.pool.pickByUID(paramInvalidUID, model, null, pickRealm)
+      paramInvalidUID = ''
+    }
+    if (!auth && stickyUID && !tried.has(stickyUID)) auth = r.pool.pickByUID(stickyUID, model, null, pickRealm)
     if (!auth && stickyUID) unbindSticky() // 粘性号在当前模型不可用（冷却/占满/模型受限/区域不符）→ 解绑
     if (!auth) auth = r.pool.pick({ tried, model, realm: pickRealm })
     if (!auth && relaxTried) auth = r.pool.pick({ model, realm: pickRealm })
@@ -916,6 +924,22 @@ async function forwardChat(opts) {
         compressRatio = C.CONTEXT_COMPRESS.aggressiveRatio
         tried.delete(auth.uid)
         r.pushLog('chat', `上游报告上下文过长 → 按 ${Math.round(compressRatio * 100)}% 裁剪历史后重试（同请求）`)
+        continue
+      }
+
+      // 11133 model_param_invalid：模型侧参数被拒，属请求级（换号同样被拒），且上游会偶发
+      // （同请求稍后重放即成功）。不罚号，同号重试一次保住账号级前缀缓存；
+      // 仍 11133 则走下面的请求级错误分支（BAD_PARAMS）直接抛出，不再轮转。
+      if (
+        kind === errMod.ERR_KIND.BAD_PARAMS &&
+        !paramInvalidRetried &&
+        errMod.isModelParamInvalid(String(err.body || errMsgOf(err)))
+      ) {
+        paramInvalidRetried = true
+        paramInvalidUID = auth.uid
+        tried.delete(auth.uid)
+        r.pushLog('chat', `11133 模型参数被拒（疑偶发）→ 同号重试一次 uid=${auth.uid.slice(0, 8)}`)
+        if (!(await sleepCancellable(500, opts.isAborted))) break
         continue
       }
 

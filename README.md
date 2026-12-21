@@ -361,7 +361,7 @@ AiRoute 只转发「当前激活模型」，客户端里填的模型名仅是占
 <details>
 <summary><b>API Key / 账号凭证会泄露吗？</b></summary>
 
-都只存本地（`server/models.json`、`server/workbuddy-auths/`），已被 `.gitignore` 排除且打包时剔除，不会出现在发布产物中；日志相关字段自动脱敏。
+都只存本地（源码模式在 `.dev-data/`，安装版在 `%APPDATA%\aiRoute\data`），已被 `.gitignore` 排除且打包时剔除，不会出现在发布产物中；日志相关字段自动脱敏。
 </details>
 
 <details>
@@ -383,6 +383,7 @@ pnpm test:e2e   # 端到端冒烟测试（本地 mock 上游，覆盖三条协�
 ```
 
 > 产物在 `app/dist-electron/`。exe 只能在 Windows 上构建、dmg 只能在 macOS 上构建（交叉架构可以，跨系统不行）。
+> 源码运行默认用仓库下的 `.dev-data/` 作数据目录，与安装版 `%APPDATA%\aiRoute\data` 分开；本地服务发现和安装版共用同一批账号时会直接退出（同一账号两边同时用会互相顶掉登录态）。确实要共用时设 `AIROUTE_ALLOW_SHARED_ACCOUNTS=1`。
 > 架构列表与产物命名以 `electron-builder.json` 的 `target` / `artifactName`（安装版见 `nsis.artifactName`）为准，`scripts/targets.js` 读取它，构建与发布自检不在脚本里另写一份。
 > 打包脚本会自动排除 API Key、WorkBuddy 凭证、个人配置（`state.json` / `server-config.json` 等）与运行数据，产物可放心分发。
 > 打完后跑 `node scripts/verify-release.js` 自检（版本一致性、平台元数据、签名、产物大小与 SHA256）。

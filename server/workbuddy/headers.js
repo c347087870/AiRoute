@@ -233,6 +233,20 @@ function conversationHeaders(meta = {}) {
 // 聊天请求头：CommonHeaders + 鉴权 + 账号头 + 归属头 + 会话头族 + 设备头
 function chatHeaders(account, meta = {}, opts = {}) {
   const headers = { ...commonHeaders(account, opts) }
+  // CN chat 对齐官方 WorkBuddy 桌面端真机形态：
+  //   - misakano7545/workbuddy2api-panel 的 cn_contract_test.go（5.9.3/5.11.3 真机抓包）
+  //     把 Origin/Referer/Accept-Language/X-Machine-ID/X-Session-ID 列为 chat 的 absent 头；
+  //   - smart-open/TraeWorkAssistant 018e99b 真机复现：多带这些头会被上游判为「非真实客户端」，
+  //     首次 200 后整个会话被吊销（invalid_token / "Session has been revoked"），RT 连带作废。
+  // 客户端走 RPC（node fetch）无浏览器语义，这几个头一律不发。仅 CN 生效：
+  // 国际版（workbuddy.ai）网关另有一套校验，头集保持原样。
+  if (!isGlobalAccount(account, opts)) {
+    delete headers.Origin
+    delete headers.Referer
+    delete headers['Accept-Language']
+    delete headers['X-Machine-ID']
+    delete headers['X-Session-ID']
+  }
   headers.Accept = 'application/json, text/event-stream'
 
   const accessToken = account?.accessToken || ''

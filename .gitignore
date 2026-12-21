@@ -39,6 +39,8 @@ server/version-cache.json
 .codebuddy/
 # pnpm dev:isolated 的独立 Electron 用户目录（与正式版单实例锁隔离）
 .dev-userdata/
+# 本地源码运行的数据目录（与安装版账号池隔离）
+.dev-data/
 .claude/
 .workbuddy-ai/
 # lockfile

@@ -686,10 +686,20 @@ async function main() {
   test('403 + 无业务信封 → WAF', () => assert.strictEqual(errors.classify(403, '<html>403 Forbidden</html>'), K.WAF_BLOCK))
   test('403 + 业务信封 → 内容拦截', () =>
     assert.strictEqual(errors.classify(403, '{"code":11128,"msg":"blocked by security policy"}'), K.CONTENT_BLOCKED))
+  test('401 + 边缘网关 HTML → 软限流（不判 session_dead，防健康号被禁用）', () => {
+    const edge = '<html><head><title>401 Authorization Required</title></head><body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center><p><em>Powered by APISIX</em></p></body></html>'
+    assert.strictEqual(errors.classify(401, edge), K.SOFT_RATE)
+    assert.strictEqual(errors.classify(400, edge), K.CLIENT, '非 401 不能命中边缘分支')
+    assert.strictEqual(errors.classify(401, '{"code":401,"message":"token expired"}'), K.CLIENT, '业务信封 401 不命中')
+  })
   test('400 + 11115 → prompt 过长', () =>
     assert.strictEqual(errors.classify(400, '{"code":11115,"msg":"prompt is too long"}'), K.PROMPT_TOO_LONG))
   test('400 + Unmarshal → 请求体解析失败', () =>
     assert.strictEqual(errors.classify(400, 'msg: Unmarshal chat params failed'), K.BAD_PARAMS))
+  test('400 + 11133 model_param_invalid → 请求级 bad_params（不罚号）', () => {
+    assert.strictEqual(errors.classify(400, '{"code":11133,"msg":"the request parameters were rejected by the model provider"}'), K.BAD_PARAMS)
+    assert.strictEqual(errors.classify(400, '{"code":11133,"msg":"invalid request parameters"}'), K.BAD_PARAMS)
+  })
   test('400 + 11140 request illegal → 账号故障', () =>
     assert.strictEqual(errors.classify(400, '{"code":11140,"msg":"request illegal"}'), K.ACCOUNT_FAULT))
   test('200 → 无错误', () => assert.strictEqual(errors.classify(200, 'ok'), K.NONE))
@@ -1505,7 +1515,9 @@ async function main() {
 
   test('设备稳定头：billing 域与 chat 域同账号同值（上游跨域一致性）', () => {
     const a = makeAuth('u9')
-    const chat = headersMod.chatHeaders(a, {}, {})
+    // 国际版 chat 仍带设备头（workbuddy.ai 网关另有校验），跨域一致性只在国际版成立；
+    // CN chat 按官方真机形态已撤掉这两个头，见下条测试。
+    const chat = headersMod.chatHeaders({ ...a, realm: 'global' }, {}, {})
     const bill = headersMod.billingHeaders(a, {})
     assert.strictEqual(bill['X-Machine-ID'], chat['X-Machine-ID'], 'billing 缺 X-Machine-ID 或与 chat 不一致')
     assert.strictEqual(bill['X-Session-ID'], chat['X-Session-ID'], 'billing 缺 X-Session-ID 或与 chat 不一致')
@@ -1513,6 +1525,22 @@ async function main() {
     // 不同账号必须不同，避免跨号串号
     const bill2 = headersMod.billingHeaders(makeAuth('other-uid'), {})
     assert.notStrictEqual(bill['X-Machine-ID'], bill2['X-Machine-ID'])
+  })
+
+  test('CN chat 头对齐官方桌面端：撤掉浏览器语义头与多余设备头', () => {
+    const cn = headersMod.chatHeaders(makeAuth('cn-user', { domain: 'www.workbuddy.cn' }), {}, {})
+    // 官方真机（panel cn_contract_test / TWA 018e99b）确认 chat 不发这些头，
+    // 多发会被上游判「非真实客户端」→ 会话被吊销、RT 连带失效。
+    for (const k of ['Origin', 'Referer', 'Accept-Language', 'X-Machine-ID', 'X-Session-ID']) {
+      assert.strictEqual(cn[k], undefined, `CN chat 不应携带 ${k}`)
+    }
+    // 保留官方 chat 确实会带的头
+    assert.strictEqual(cn['X-CodeBuddy-Request'], '1')
+    assert.strictEqual(cn['X-Domain'], 'www.workbuddy.cn')
+    assert.ok(cn['X-Client-Version'] && cn['X-Client-Platform'] && cn['X-Client-Product'])
+    // 国际版不受影响：这些头照旧发送
+    const gl = headersMod.chatHeaders(makeAuth('gl-user', { realm: 'global' }), {}, {})
+    assert.ok(gl.Origin && gl['Accept-Language'] && gl['X-Machine-ID'])
   })
 
   test('设备稳定头：无 uid 账号不臆造设备身份', () => {
@@ -2556,8 +2584,10 @@ async function main() {
     const a = headersMod.chatHeaders(makeAuth('c1', { enterpriseId: 'e9', domain: 'copilot.tencent.com' }), {}, {})
     assert.strictEqual(a['X-Enterprise-Id'], 'e9')
     assert.strictEqual(a['X-Domain'], 'copilot.tencent.com')
-    assert.strictEqual(a.Origin, 'https://www.codebuddy.cn')
-    assert.strictEqual(a['Accept-Language'], 'zh-CN')
+    // CN chat 对齐官方真机：不带浏览器语义头（panel cn_contract_test / TWA 018e99b）
+    assert.strictEqual(a.Origin, undefined)
+    assert.strictEqual(a.Referer, undefined)
+    assert.strictEqual(a['Accept-Language'], undefined)
     const b = headersMod.chatHeaders(makeAuth('c2', { domain: '' }), {}, {})
     assert.strictEqual(b['X-No-Enterprise-Id'], '1')
     assert.strictEqual(b['X-No-Department-Info'], '1')
@@ -4868,6 +4898,89 @@ async function main() {
       assert.strictEqual(r.residue(), 2, 'Flush 后累计应剪掉 2 行')
     })
   }
+
+  // ==================== 11133 model_param_invalid 请求级 → 同号重试一次 ====================
+  group('23. 11133 同号重试 runtime')
+
+  await testAsync('11133 偶发 → 同号重试一次成功（不罚号、不换号）', async () => {
+    const runtimeMod = require(path.join(wbDir, 'runtime.js'))
+    const { Readable } = require('stream')
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-11133-retry-'))
+    runtimeMod.__resetForTest()
+    runtimeMod.init({ dataDir: tmp, enabledModels: [] })
+    const r = runtimeMod.getRuntime()
+    r.pool.add(makeAuth('r1'))
+    r.pool.add(makeAuth('r2'))
+    const orig = clientMod.chatStream
+    // 运行时里 sleepCancellable / 调度器定时器都是 unref 的：测试里要自己挂一个 ref 定时器，
+    // 否则 await 同一 tick 的 500ms 退避时会提前退出事件循环（进程静默结束）
+    const keepAlive = setInterval(() => {}, 250)
+    let calls = 0
+    clientMod.chatStream = async () => {
+      calls++
+      if (calls === 1) {
+        const text = '{"code":11133,"msg":"the request parameters were rejected by the model provider"}'
+        const e = new Error('upstream bad_params (http 400): ' + text)
+        e.kind = errors.classify(400, text)
+        e.status = 400
+        e.body = text
+        throw e
+      }
+      const sse = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\ndata: [DONE]\n\n'
+      return { status: 200, stream: Readable.from([sse]), headers: {} }
+    }
+    try {
+      const body = JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: false })
+      const out = await runtimeMod.forwardChat({ body, isStream: false, model: 'auto', realm: 'cn', onDone: () => {} })
+      assert.strictEqual(calls, 2, '应同号重试一次')
+      assert.strictEqual(out.uid, 'r1', '重试仍是同一个号')
+      const st = r.pool.list().find(a => a.uid === 'r1')
+      assert.strictEqual(st.consecutiveFails, 0, '请求级错误不罚号')
+    } finally {
+      clearInterval(keepAlive)
+      clientMod.chatStream = orig
+      runtimeMod.__resetForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  await testAsync('11133 持续 → 重试一次后按 bad_params 抛出，不换号不罚号', async () => {
+    const runtimeMod = require(path.join(wbDir, 'runtime.js'))
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-11133-hard-'))
+    runtimeMod.__resetForTest()
+    runtimeMod.init({ dataDir: tmp, enabledModels: [] })
+    const r = runtimeMod.getRuntime()
+    r.pool.add(makeAuth('h1'))
+    r.pool.add(makeAuth('h2'))
+    const orig = clientMod.chatStream
+    const keepAlive = setInterval(() => {}, 250)
+    let calls = 0
+    clientMod.chatStream = async () => {
+      calls++
+      const text = '{"code":11133,"msg":"the request parameters were rejected by the model provider"}'
+      const e = new Error('upstream bad_params (http 400): ' + text)
+      e.kind = errors.classify(400, text)
+      e.status = 400
+      e.body = text
+      throw e
+    }
+    try {
+      const body = JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: false })
+      await assert.rejects(
+        () => runtimeMod.forwardChat({ body, isStream: false, model: 'auto', realm: 'cn' }),
+        err => err.kind === errors.ERR_KIND.BAD_PARAMS
+      )
+      assert.strictEqual(calls, 2, '只同号重试一次，不再轮转其他号')
+      for (const a of r.pool.list()) {
+        assert.strictEqual(a.consecutiveFails, 0, `请求级错误不罚号：${a.uid}`)
+      }
+    } finally {
+      clearInterval(keepAlive)
+      clientMod.chatStream = orig
+      runtimeMod.__resetForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 
   // ==================== 汇总 ====================
   console.log(`\n${'='.repeat(52)}`)
