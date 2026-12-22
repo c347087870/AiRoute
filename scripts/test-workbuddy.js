@@ -706,6 +706,7 @@ async function main() {
     assert.ok(!errors.isSessionRevoked(''), '无声明不判吊销')
     assert.ok(errors.isEdgeHtml401(401, '<html>401 Authorization Required openresty</html>'))
     assert.ok(!errors.isEdgeHtml401(403, '<html>403 Forbidden</html>'), '非 401 不算网关 401')
+    assert.ok(!errors.isEdgeHtml401(401, '{"code":401,"message":"APISIX Authorization required"}'), 'JSON 不是 HTML 文档，不能按边缘 401 放过')
   })
   test('响应体权威吊销标记：只认显式声明（externalRevocation / refresh token revoked）', () => {
     assert.ok(errors.isRevokedBody('{"code":12153,"msg":"x","externalRevocation":true}'))
@@ -1481,13 +1482,13 @@ async function main() {
 
   test('UA 三段式（CN 固定 WorkBuddy 标识）', () => {
     const ua = headersMod.userAgent({ uid: 'u' })
-    assert.strictEqual(ua, `WorkBuddy/${constants.DEFAULT_CLIENT_VERSION} WorkBuddy/${constants.DEFAULT_CLIENT_VERSION} CLI/2.137.1`)
+    assert.strictEqual(ua, `WorkBuddy/${constants.DEFAULT_CLIENT_VERSION} WorkBuddy/${constants.DEFAULT_CLIENT_VERSION} CLI/${constants.DEFAULT_CLI_VERSION}`)
   })
 
   test('chat 请求头永不携带 X-Refresh-Token', () => {
     const h = headersMod.chatHeaders(makeAuth('u7'), {}, {})
     assert.ok(!('X-Refresh-Token' in h))
-    assert.strictEqual(h['X-CodeBuddy-Request'], '1')
+    assert.strictEqual(h['X-Product'], 'SaaS')
     assert.ok(h.Authorization.startsWith('Bearer '))
   })
 
@@ -1520,14 +1521,17 @@ async function main() {
     assert.notStrictEqual(cn['X-Client-Product'], gl['X-Client-Product'], 'realm 不得互相污染')
   })
 
-  test('客户端身份头：chat 与 billing 两域都要带（官方是 origin 级注入）', () => {
-    for (const [name, h] of [
-      ['chat', headersMod.chatHeaders(makeAuth('u9'), {}, {})],
-      ['billing', headersMod.billingHeaders(makeAuth('u9'), {})]
-    ]) {
-      assert.strictEqual(h['X-Client-Version'], constants.DEFAULT_CLIENT_VERSION, `${name} 缺 X-Client-Version`)
-      assert.strictEqual(h['X-Client-Product'], 'WorkBuddy', `${name} 缺 X-Client-Product`)
-      assert.ok(h['X-Client-Platform'], `${name} 缺 X-Client-Platform`)
+  test('客户端身份头：billing 与 国际版 chat 携带；CN chat 极简形态不带', () => {
+    const bill = headersMod.billingHeaders(makeAuth('u9'), {})
+    assert.strictEqual(bill['X-Client-Version'], constants.DEFAULT_CLIENT_VERSION, 'billing 缺 X-Client-Version')
+    assert.strictEqual(bill['X-Client-Product'], 'WorkBuddy', 'billing 缺 X-Client-Product')
+    assert.ok(bill['X-Client-Platform'], 'billing 缺 X-Client-Platform')
+    const glChat = headersMod.chatHeaders(makeAuth('u9', { realm: 'global' }), {}, {})
+    assert.strictEqual(glChat['X-Client-Version'], constants.DEFAULT_CLIENT_VERSION, '国际版 chat 缺 X-Client-Version')
+    // CN chat 对齐官方极简头集，客户端身份头反而属于多余指纹（PR #279）
+    const cnChat = headersMod.chatHeaders(makeAuth('u9'), {}, {})
+    for (const k of ['X-Client-Version', 'X-Client-Product', 'X-Client-Platform']) {
+      assert.strictEqual(cnChat[k], undefined, `CN chat 不应携带 ${k}`)
     }
   })
 
@@ -1559,17 +1563,24 @@ async function main() {
     assert.ok(/^[0-9a-f]{32}$/.test(cn['X-Request-ID']), 'CN billing 必带 32 hex X-Request-ID')
   })
 
-  test('CN chat 头对齐官方桌面端：撤掉浏览器语义头与多余设备头', () => {
-    const cn = headersMod.chatHeaders(makeAuth('cn-user', { domain: 'www.workbuddy.cn' }), {}, {})
-    // 官方真机（panel cn_contract_test / TWA 018e99b）确认 chat 不发这些头，
-    // 多发会被上游判「非真实客户端」→ 会话被吊销、RT 连带失效。
-    for (const k of ['Origin', 'Referer', 'Accept-Language', 'X-Machine-ID', 'X-Session-ID']) {
+  test('CN chat 头对齐官方桌面端极简形态：只留 8 个必需头', () => {
+    const cn = headersMod.chatHeaders(makeAuth('cn-user', { domain: 'www.codebuddy.cn' }), {}, {})
+    // 官方桌面端 chat 形态（TraeWorkAssistant PR #279）：多带任何客户端不发的头
+    // 都会被上游判「非真实客户端」→ 首次请求 200 后整条会话被吊销。
+    for (const k of [
+      'Origin', 'Referer', 'Accept-Language', 'X-Machine-ID', 'X-Session-ID',
+      'X-CodeBuddy-Request', 'X-Requested-With', 'X-IDE-Name', 'X-IDE-Type', 'X-IDE-Version',
+      'X-Agent-Purpose', 'X-Device-Token',
+      'X-Conversation-ID', 'X-Conversation-Request-ID', 'X-Conversation-Message-ID',
+      'X-Stainless-Lang'
+    ]) {
       assert.strictEqual(cn[k], undefined, `CN chat 不应携带 ${k}`)
     }
-    // 保留官方 chat 确实会带的头
-    assert.strictEqual(cn['X-CodeBuddy-Request'], '1')
-    assert.strictEqual(cn['X-Domain'], 'www.workbuddy.cn')
-    assert.ok(cn['X-Client-Version'] && cn['X-Client-Platform'] && cn['X-Client-Product'])
+    assert.strictEqual(cn['X-Domain'], 'www.workbuddy.cn', 'X-Domain 固定为 chat 入口主机，不透传账号 domain')
+    assert.strictEqual(cn['X-Product'], 'SaaS')
+    assert.strictEqual(cn.Accept, 'text/event-stream')
+    assert.strictEqual(cn['Content-Type'], 'application/json')
+    assert.ok(/^[0-9a-f]{32}$/.test(cn['X-Request-ID']))
     // 国际版不受影响：这些头照旧发送
     const gl = headersMod.chatHeaders(makeAuth('gl-user', { realm: 'global' }), {}, {})
     assert.ok(gl.Origin && gl['Accept-Language'] && gl['X-Machine-ID'])
@@ -1681,7 +1692,7 @@ async function main() {
   })
 
   test('constants 常量表关键值', () => {
-    assert.strictEqual(constants.CHAT_BASE_CN, 'https://copilot.tencent.com')
+    assert.strictEqual(constants.CHAT_BASE_CN, 'https://www.workbuddy.cn')
     assert.strictEqual(constants.BILLING_BASE_CN, 'https://www.codebuddy.cn')
     assert.strictEqual(constants.WEB_BASE_CN, 'https://www.workbuddy.cn')
     assert.strictEqual(constants.CHAT_COMPLETIONS_PATH, '/v2/chat/completions')
@@ -2604,7 +2615,7 @@ async function main() {
 
   test('三个 base 函数：默认 CN 域 + opts 覆盖位', () => {
     const cn = { domain: 'copilot.tencent.com' }
-    assert.strictEqual(headersMod.chatBaseOf(cn, {}), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf(cn, {}), 'https://www.workbuddy.cn')
     assert.strictEqual(headersMod.billingBaseOf(cn, {}), 'https://www.codebuddy.cn')
     assert.strictEqual(headersMod.webBaseOf(cn, {}), 'https://www.workbuddy.cn')
     assert.strictEqual(headersMod.chatBaseOf(cn, { chatBaseCN: 'http://cn.local' }), 'http://cn.local')
@@ -2612,11 +2623,11 @@ async function main() {
     assert.strictEqual(headersMod.webBaseOf(cn, { webBaseCN: 'http://w.local' }), 'http://w.local')
   })
 
-  test('chatHeaders：CN 只发有值企业头、X-Domain 恒有值、不发 X-No-* 哨兵', () => {
+  test('chatHeaders：CN 极简头集，X-Domain 固定 chat 主机，不发企业头与哨兵头', () => {
     const a = headersMod.chatHeaders(makeAuth('c1', { enterpriseId: 'e9', domain: 'copilot.tencent.com' }), {}, {})
-    assert.strictEqual(a['X-Enterprise-Id'], 'e9')
-    assert.strictEqual(a['X-Domain'], 'copilot.tencent.com')
-    // CN chat 对齐官方真机：不带浏览器语义头（panel cn_contract_test / TWA 018e99b）
+    assert.strictEqual(a['X-Enterprise-Id'], undefined, '官方 CN chat 不携带企业头')
+    assert.strictEqual(a['X-Domain'], 'www.workbuddy.cn')
+    // CN chat 对齐官方真机：不带浏览器语义头（TraeWorkAssistant PR #279）
     assert.strictEqual(a.Origin, undefined)
     assert.strictEqual(a.Referer, undefined)
     assert.strictEqual(a['Accept-Language'], undefined)
@@ -2624,7 +2635,7 @@ async function main() {
     assert.strictEqual(b['X-Enterprise-Id'], undefined, '个人号不发企业头')
     assert.strictEqual(b['X-No-Enterprise-Id'], undefined, '桌面端不发 X-No-Enterprise-Id 哨兵')
     assert.strictEqual(b['X-No-Department-Info'], undefined, '桌面端不发 X-No-Department-Info 哨兵')
-    assert.ok(b['X-Domain'], 'X-Domain 缺失时回落 chat base 主机名，不能缺头')
+    assert.strictEqual(b['X-Domain'], 'www.workbuddy.cn', 'X-Domain 固定 chat base 主机名，不能缺头')
   })
 
   test('mergeModelList：primary 字段权威、secondary 只补缺失 id', () => {
@@ -2640,24 +2651,14 @@ async function main() {
     assert.strictEqual(constants.DAILY_CHECKIN_PATH_V2, '/v2/billing/meter/daily-checkin')
   })
 
-  // ==================== 8.6 CN 真机黄金头集契约 ====================
-  // 口径来源：misakano7545/workbuddy2api-panel 的 cn_contract_test.go
-  // （5.9.3 / 5.11.3 / 5.13.1 真机抓包，头集合要求**精确相等**，多发少发都是指纹）
-  group('8.6 CN 真机黄金头集契约（5.13.1 抓包口径）')
+  // ==================== 8.6 CN 请求头契约 ====================
+  // chat 口径：TraeWorkAssistant PR #279（CN 官方桌面端极简 chat 头，重登后 214 次全 200）
+  // billing / refresh / v3config 口径：misakano panel 5.13.1 真机抓包
+  group('8.6 CN 请求头契约（chat 极简 / 其余路径真机黄金集）')
 
   const CN_CHAT_GOLDEN = [
-    'accept', 'authorization', 'acp-connection-id', 'b3', 'baggage', 'content-type',
-    'traceparent', 'user-agent',
-    'x-agent-intent', 'x-agent-purpose', 'x-agent-runtime', 'x-agent-type',
-    'x-b3-parentspanid', 'x-b3-sampled', 'x-b3-spanid', 'x-b3-traceid',
-    'x-codebuddy-request', 'x-conversation-id', 'x-conversation-message-id',
-    'x-conversation-request-id', 'x-domain', 'x-ide-name', 'x-ide-type', 'x-ide-version',
-    'x-private-data', 'x-product', 'x-request-id', 'x-requested-with',
-    'x-root-request-id', 'x-trace-id', 'x-user-id',
-    'x-stainless-arch', 'x-stainless-lang', 'x-stainless-os',
-    'x-stainless-package-version', 'x-stainless-retry-count',
-    'x-stainless-runtime', 'x-stainless-runtime-version',
-    'x-client-version', 'x-client-platform', 'x-client-product'
+    'accept', 'authorization', 'content-type', 'user-agent', 'x-domain',
+    'x-product', 'x-request-id', 'x-user-id'
   ]
   const CN_BILLING_GOLDEN = [
     'accept', 'authorization', 'content-type', 'user-agent', 'x-domain',
@@ -2694,78 +2695,47 @@ async function main() {
     assertExactSet(headersMod.v3ConfigHeaders(acct, CN_CONTRACT_OPTS), CN_V3CONFIG_GOLDEN, 'v3config')
   })
 
-  test('CN chat 关键头取值对齐真机（Accept / X-Product / X-Private-Data / agent 三头 / SDK 指纹）', () => {
+  test('CN chat 关键头取值对齐官方桌面端（UA / Accept / X-Domain / X-Request-ID）', () => {
     const h = headersMod.chatHeaders(makeAuth('cn-vals', { domain: 'www.codebuddy.cn' }), {}, CN_CONTRACT_OPTS)
-    assert.strictEqual(h.Accept, 'application/json', '真机 chat 只发 application/json')
-    assert.strictEqual(h['X-Product'], 'SaaS', 'X-Product 恒 SaaS，产品名由 X-IDE-* 承载')
-    assert.strictEqual(h['X-Private-Data'], 'false', '个人号真机恒 false')
-    assert.strictEqual(h['X-Agent-Runtime'], 'local-agent')
-    assert.strictEqual(h['X-Agent-Type'], 'main')
-    assert.strictEqual(h['X-Agent-Intent'], 'craft')
-    assert.strictEqual(h['X-CodeBuddy-Request'], '1')
-    assert.strictEqual(h['X-Requested-With'], 'XMLHttpRequest')
-    assert.strictEqual(h['X-Stainless-Package-Version'], '6.25.0')
-    assert.strictEqual(h['X-Stainless-Runtime-Version'], 'v22.21.1')
-    assert.strictEqual(h['X-Stainless-OS'], 'Windows')
-    assert.strictEqual(h['X-Stainless-Arch'], 'x64')
-    assert.strictEqual(h['X-Stainless-Lang'], 'js')
-    assert.strictEqual(h['X-Stainless-Runtime'], 'node')
-    assert.strictEqual(h['X-Stainless-Retry-Count'], '0')
-    // 企业号：X-Private-Data 随「模型优化关闭」取 true
-    const ent = headersMod.chatHeaders(makeAuth('cn-ent', { domain: 'www.codebuddy.cn', enterpriseId: 'e1' }), {}, CN_CONTRACT_OPTS)
-    assert.strictEqual(ent['X-Private-Data'], 'true')
-  })
-
-  test('CN 会话/链路 ID 形态：32 hex 消息族、UUIDv7 会话族、B3+W3C 双发、baggage 四成员', () => {
-    const acct = makeAuth('cn-ids', { domain: 'www.codebuddy.cn' })
-    const h = headersMod.chatHeaders(acct, { conversationId: 'sess-abc' }, CN_CONTRACT_OPTS)
-    const hex32 = /^[0-9a-f]{32}$/
-    const hex16 = /^[0-9a-f]{16}$/
-    const uuidv7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-    for (const k of ['X-Request-ID', 'X-Conversation-Message-ID', 'X-Conversation-Request-ID', 'X-Root-Request-ID', 'X-Trace-ID']) {
-      assert.ok(hex32.test(h[k]), `${k} 必须是 32 hex：${h[k]}`)
-    }
-    assert.ok(uuidv7.test(h['X-Conversation-ID']), `X-Conversation-ID 必须是 UUIDv7：${h['X-Conversation-ID']}`)
-    assert.ok(uuidv7.test(h['acp-connection-id']), `acp-connection-id 必须是 UUIDv7：${h['acp-connection-id']}`)
-    assert.notStrictEqual(h['X-Conversation-ID'], h['acp-connection-id'], '会话 ID 与 acp 连接 ID 不得同值')
-    assert.strictEqual(h['X-Conversation-Message-ID'], h['X-Request-ID'], '消息级两头必须同值')
-    assert.strictEqual(h['X-Root-Request-ID'], h['X-Conversation-Request-ID'], '根请求 = 轮级聚合主键')
-    assert.notStrictEqual(h['X-Trace-ID'], h['X-Conversation-Request-ID'], '真机两族恒不相等，不得回落')
-    assert.strictEqual(h['X-B3-TraceId'], h['X-Trace-ID'], 'B3 TraceId 跟随 X-Trace-ID')
-    assert.ok(hex16.test(h['X-B3-SpanId']) && hex16.test(h['X-B3-ParentSpanId']), 'span 必须是 16 hex')
-    assert.strictEqual(h['X-B3-Sampled'], '1')
-    assert.strictEqual(h.b3, `${h['X-B3-TraceId']}-${h['X-B3-SpanId']}-1-${h['X-B3-ParentSpanId']}`)
-    assert.strictEqual(h.traceparent, `00-${h['X-B3-TraceId']}-${h['X-B3-SpanId']}-01`)
+    assert.strictEqual(h.Accept, 'text/event-stream')
+    assert.strictEqual(h['Content-Type'], 'application/json')
+    assert.strictEqual(h['X-Product'], 'SaaS')
+    assert.strictEqual(h['X-Domain'], 'www.workbuddy.cn', '不能透传账号 domain=www.codebuddy.cn')
     assert.strictEqual(
-      h.baggage,
-      `buddyId=,buddyName=,codebuddy.session_id=${h['X-Conversation-ID']},codebuddy.conversation_request_id=${h['X-Conversation-Request-ID']}`,
-      'baggage 成员集合固定 4 个（空值也发），且与同请求头体一致'
+      h['User-Agent'],
+      'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0',
+      '官方桌面端三段式 UA，版本取自 identity'
     )
+    assert.ok(/^[0-9a-f]{32}$/.test(h['X-Request-ID']), 'X-Request-ID 必须是 32 hex')
+    // 即使配置了 codebuddy 使用端身份，CN chat 的 UA 仍须保持官方 WorkBuddy 桌面形态
+    const cb = headersMod.chatHeaders(
+      makeAuth('cn-cb', { domain: 'www.codebuddy.cn' }),
+      {},
+      { ...CN_CONTRACT_OPTS, clientIdentity: 'codebuddy' }
+    )
+    assert.ok(cb['User-Agent'].startsWith('WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/'), `实际 ${cb['User-Agent']}`)
+    // 企业号同样只发极简头集，不额外加企业/隐私头
+    const ent = headersMod.chatHeaders(
+      makeAuth('cn-ent', { domain: 'www.codebuddy.cn', enterpriseId: 'e1' }),
+      {},
+      CN_CONTRACT_OPTS
+    )
+    assertExactSet(ent, CN_CHAT_GOLDEN, 'chat(enterprise)')
   })
 
-  test('CN 会话稳定性：同会话跨轮同 ID、span 逐次变化、无会话源时全随机', () => {
-    const acct = makeAuth('cn-stable', { domain: 'www.codebuddy.cn' })
+  test('CN chat 不带会话/链路头：仅每次独立的 32 hex X-Request-ID', () => {
+    const acct = makeAuth('cn-ids', { domain: 'www.codebuddy.cn' })
     const a = headersMod.chatHeaders(acct, { conversationId: 'sess-1' }, CN_CONTRACT_OPTS)
     const b = headersMod.chatHeaders(acct, { conversationId: 'sess-1' }, CN_CONTRACT_OPTS)
-    const c = headersMod.chatHeaders(acct, { conversationId: 'sess-2' }, CN_CONTRACT_OPTS)
-    assert.strictEqual(a['X-Conversation-ID'], b['X-Conversation-ID'], '同会话 ID 必须稳定')
-    assert.strictEqual(a['acp-connection-id'], b['acp-connection-id'], '同会话 acp 连接 ID 必须稳定')
-    assert.strictEqual(a['X-B3-ParentSpanId'], b['X-B3-ParentSpanId'], '同会话 parent span 必须稳定')
-    assert.strictEqual(a['X-Trace-ID'], b['X-Trace-ID'], '同会话 trace 必须稳定')
-    assert.notStrictEqual(a['X-B3-SpanId'], b['X-B3-SpanId'], 'span 每条消息独立')
-    assert.notStrictEqual(a['X-Request-ID'], b['X-Request-ID'], '消息级 ID 每条独立')
-    assert.notStrictEqual(a['X-Conversation-ID'], c['X-Conversation-ID'], '跨会话必须不同')
-    // 不同账号打同一会话源也不共用（避免跨号共用上游前缀缓存槽）
-    const other = headersMod.chatHeaders(makeAuth('cn-other', { domain: 'www.codebuddy.cn' }), { conversationId: 'sess-1' }, CN_CONTRACT_OPTS)
-    assert.notStrictEqual(a['X-Conversation-ID'], other['X-Conversation-ID'], 'uid 参与派生，跨账号不得同值')
-    // 客户端已给 UUID 形态会话 → 原样透传
-    const given = '0199a0b1-2c3d-7e4f-8a9b-0c1d2e3f4a5b'
-    assert.strictEqual(headersMod.chatHeaders(acct, { conversationId: given }, CN_CONTRACT_OPTS)['X-Conversation-ID'], given)
-    // 无会话源（面板任务 / 零值 meta）：不臆造稳定性
-    const n1 = headersMod.chatHeaders(acct, {}, CN_CONTRACT_OPTS)
-    const n2 = headersMod.chatHeaders(acct, {}, CN_CONTRACT_OPTS)
-    assert.notStrictEqual(n1['X-Conversation-ID'], n2['X-Conversation-ID'])
-    assert.notStrictEqual(n1['X-B3-ParentSpanId'], n2['X-B3-ParentSpanId'])
+    assert.ok(/^[0-9a-f]{32}$/.test(a['X-Request-ID']))
+    assert.notStrictEqual(a['X-Request-ID'], b['X-Request-ID'], 'X-Request-ID 每条请求独立')
+    for (const k of [
+      'X-Conversation-ID', 'X-Conversation-Request-ID', 'X-Conversation-Message-ID',
+      'X-Root-Request-ID', 'X-Trace-ID', 'X-B3-TraceId', 'X-B3-SpanId', 'X-B3-ParentSpanId',
+      'X-B3-Sampled', 'b3', 'traceparent', 'baggage', 'acp-connection-id'
+    ]) {
+      assert.strictEqual(a[k], undefined, `CN chat 不应携带会话/链路头 ${k}`)
+    }
   })
 
   test('国际版头集合不受 CN 契约影响（回归）', () => {
@@ -3088,11 +3058,11 @@ async function main() {
     assert.strictEqual(headersMod.billingBaseOf(gl, {}), 'https://www.workbuddy.ai')
     assert.strictEqual(headersMod.webBaseOf(gl, {}), 'https://www.workbuddy.ai')
     // 国内版三域保持原样（回归）
-    assert.strictEqual(headersMod.chatBaseOf(cn, {}), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf(cn, {}), 'https://www.workbuddy.cn')
     assert.strictEqual(headersMod.billingBaseOf(cn, {}), 'https://www.codebuddy.cn')
     assert.strictEqual(headersMod.webBaseOf(cn, {}), 'https://www.workbuddy.cn')
     // 旧账号（无 realm）走国内版域
-    assert.strictEqual(headersMod.chatBaseOf({ uid: 'x' }, {}), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf({ uid: 'x' }, {}), 'https://www.workbuddy.cn')
   })
 
   test('国际版 UA 平台段为 WorkBuddy AI（送错会触发 403/11140）', () => {
@@ -3124,10 +3094,10 @@ async function main() {
     assert.strictEqual(h['X-No-Enterprise-Id'], '1')
     assert.strictEqual(h['X-Enterprise-Id'], undefined, '国际版不应带企业头')
     assert.strictEqual(h['Accept-Language'], 'en-US')
-    // 国内版：domain 原样透传，且不发 X-No-* 哨兵（回归）
+    // 国内版：X-Domain 固定 chat 主机，不透传账号 domain，且不发 X-No-* 哨兵（回归）
     const cn = { uid: 'c', realm: 'cn', domain: 'www.codebuddy.cn', accessToken: 't' }
     const hc = headersMod.chatHeaders(cn, {}, {})
-    assert.strictEqual(hc['X-Domain'], 'www.codebuddy.cn')
+    assert.strictEqual(hc['X-Domain'], 'www.workbuddy.cn')
     assert.strictEqual(hc['X-No-Enterprise-Id'], undefined)
   })
 
@@ -3269,16 +3239,16 @@ async function main() {
       '/v2/billing/meter/daily-checkin'
     ])
     // 国内版 OAuth 不受影响
-    assert.strictEqual(headersMod.chatBaseOf(null, cnOpts), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf(null, cnOpts), 'https://www.workbuddy.cn')
     assert.strictEqual(headersMod.originRefererOf(null, cnOpts), 'https://www.codebuddy.cn')
     assert.ok(headersMod.userAgent(null, cnOpts).includes(`WorkBuddy/${constants.DEFAULT_CLIENT_VERSION} WorkBuddy/`))
     // 无区域信息（旧调用）回落国内版，且不抛错
-    assert.strictEqual(headersMod.chatBaseOf(null, {}), 'https://copilot.tencent.com')
-    assert.strictEqual(headersMod.chatBaseOf(undefined, undefined), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf(null, {}), 'https://www.workbuddy.cn')
+    assert.strictEqual(headersMod.chatBaseOf(undefined, undefined), 'https://www.workbuddy.cn')
     assert.strictEqual(headersMod.billingMeterPathsOf(undefined, undefined).length, 1)
     // 有账号对象时以账号为准
     assert.strictEqual(headersMod.chatBaseOf({ realm: 'global' }, {}), 'https://www.workbuddy.ai')
-    assert.strictEqual(headersMod.chatBaseOf({ realm: 'cn' }, {}), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf({ realm: 'cn' }, {}), 'https://www.workbuddy.cn')
   })
 
   test('rtOpts 必须下发 realm（否则 OAuth 无法按区域选域名）', () => {
@@ -3304,7 +3274,7 @@ async function main() {
     assert.strictEqual(runtimeMod.rtOpts(r, undefined).realm, 'cn', '未指定按国内版')
     // 端到端：拿 rtOpts 的产物直接问域名
     assert.strictEqual(headersMod.chatBaseOf(null, gl), 'https://www.workbuddy.ai')
-    assert.strictEqual(headersMod.chatBaseOf(null, cn), 'https://copilot.tencent.com')
+    assert.strictEqual(headersMod.chatBaseOf(null, cn), 'https://www.workbuddy.cn')
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -3549,6 +3519,16 @@ async function main() {
     // 5) derivedUA 缺省回落 constants 官方默认
     const d = identityMod.derivedUA({})
     assert.ok(d.workbuddyUA.startsWith('WorkBuddy/'), '缺省也能拼出 UA')
+  })
+
+  test('identity 加载：丢弃已保存的旧默认 chatBase（copilot.tencent.com），自定义端点保留', () => {
+    const identityMod = require(path.join(wbDir, 'identity.js'))
+    const migrated = identityMod.normalize({ chatBase: 'https://copilot.tencent.com/', clientVersion: '5.13.2' })
+    assert.strictEqual(migrated.chatBase, undefined, '旧默认域名应被丢弃，回落新默认 www.workbuddy.cn')
+    assert.strictEqual(migrated.clientVersion, '5.13.2', '其它覆盖不受影响')
+    assert.strictEqual(identityMod.effective(migrated).chatBase, 'https://www.workbuddy.cn')
+    const custom = identityMod.normalize({ chatBase: 'https://my-proxy.example.com/base' })
+    assert.strictEqual(custom.chatBase, 'https://my-proxy.example.com/base', '真正的自定义端点必须保留')
   })
 
   // ==================== 17. 区域隔离与档位快照（回归）====================
@@ -5166,16 +5146,47 @@ async function main() {
     'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"'
   const SSE_OK =
     'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\ndata: [DONE]\n\n'
-  const gateway401Error = wwwAuth => {
-    const e = new Error('upstream gateway_unauthorized (http 401): ' + EDGE_401_HTML)
+  const JSON_401_BODY = '{"code":401,"message":"token expired"}'
+  const gateway401Error = (wwwAuth, body = EDGE_401_HTML) => {
+    const e = new Error('upstream gateway_unauthorized (http 401): ' + body)
     e.kind = errors.ERR_KIND.GATEWAY_UNAUTHORIZED
     e.status = 401
-    e.body = EDGE_401_HTML
+    e.body = body
     if (wwwAuth) e.wwwAuthenticate = wwwAuth
     return e
   }
 
-  await testAsync('明确吊销（invalid_token + revoked）→ 立即禁用待重登，不按限流冷却、不再放大轮转', async () => {
+  await testAsync('边缘 HTML 401 即使带 revoked 头也按请求形态风控 → 短退避 30s、不禁用、不 refresh', async () => {
+    const runtimeMod = require(path.join(wbDir, 'runtime.js'))
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-gw401-edge-'))
+    runtimeMod.__resetForTest()
+    runtimeMod.init({ dataDir: tmp, enabledModels: [] })
+    const r = runtimeMod.getRuntime()
+    r.pool.add(makeAuth('ev1'))
+    const origChat = clientMod.chatStream
+    const origRefresh = clientMod.refreshToken
+    const keepAlive = setInterval(() => {}, 250)
+    let refreshCalls = 0
+    clientMod.chatStream = async () => { throw gateway401Error(REVOKED_WWW_AUTH) }
+    clientMod.refreshToken = async () => { refreshCalls++; return { ok: true, changed: false } }
+    try {
+      const body = JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: false })
+      await assert.rejects(() => runtimeMod.forwardChat({ body, isStream: false, model: 'auto', realm: 'cn' }))
+      const a = r.pool.list().find(x => x.uid === 'ev1')
+      assert.strictEqual(a.disabled, false, '边缘 HTML 401 不得禁用健康账号')
+      assert.strictEqual(a.cooling, true, '只做短退避')
+      assert.strictEqual(a.consecutiveFails, 0, '不推进失败计数')
+      assert.strictEqual(refreshCalls, 0, '不触发 refresh，避免无谓轮换 RT')
+    } finally {
+      clearInterval(keepAlive)
+      clientMod.chatStream = origChat
+      clientMod.refreshToken = origRefresh
+      runtimeMod.__resetForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  await testAsync('明确吊销（invalid_token + revoked，JSON 401）→ 立即禁用待重登，不按限流冷却、不再放大轮转', async () => {
     const runtimeMod = require(path.join(wbDir, 'runtime.js'))
     const { Readable } = require('stream')
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-gw401-revoked-'))
@@ -5192,7 +5203,7 @@ async function main() {
     let refreshCalls = 0
     clientMod.chatStream = async () => {
       calls++
-      throw gateway401Error(REVOKED_WWW_AUTH)
+      throw gateway401Error(REVOKED_WWW_AUTH, JSON_401_BODY)
     }
     clientMod.refreshToken = async () => {
       refreshCalls++
@@ -5238,7 +5249,7 @@ async function main() {
       calls++
       if (calls === 1) {
         firstUID = auth.uid
-        throw gateway401Error('')
+        throw gateway401Error('', JSON_401_BODY)
       }
       return { status: 200, stream: Readable.from([SSE_OK]), headers: {} }
     }
@@ -5277,7 +5288,7 @@ async function main() {
     const origRefresh = clientMod.refreshToken
     const keepAlive = setInterval(() => {}, 250)
     clientMod.chatStream = async () => {
-      throw gateway401Error('')
+      throw gateway401Error('', JSON_401_BODY)
     }
     clientMod.refreshToken = async () => ({ ok: false, kind: errors.ERR_KIND.SESSION_DEAD })
     try {
@@ -5315,7 +5326,7 @@ async function main() {
     let refreshCalls = 0
     clientMod.chatStream = async () => {
       calls++
-      throw gateway401Error('')
+      throw gateway401Error('', JSON_401_BODY)
     }
     clientMod.refreshToken = async () => {
       refreshCalls++
@@ -5354,7 +5365,7 @@ async function main() {
     const origRefresh = clientMod.refreshToken
     const keepAlive = setInterval(() => {}, 250)
     clientMod.chatStream = async () => {
-      throw gateway401Error('')
+      throw gateway401Error('', JSON_401_BODY)
     }
     // refresh 回 400 + 显式吊销标记：kind 落到 client，但标记是权威证据
     clientMod.refreshToken = async () => ({

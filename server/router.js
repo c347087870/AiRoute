@@ -3644,6 +3644,13 @@ app.post('/api/channels/test', async (req, res) => {
       // 否则用户只能去别处点恢复
       const ref = channelModelRef(model)
       if (ref) modelHealth.noteSuccess(ref)
+      // 单模型测试通过就立刻摘掉上次巡检留下的 unavailable 标记，
+      // 不然「已验证通过」与卡片上的「不可用」会同时存在。
+      try {
+        const rt = channels.getRuntime()
+        const cleared = rt ? await rt.rpc({ method: 'model.clearUnavailable', payload: { modelId: model } }) : null
+        if (cleared?.ok && cleared.value?.cleared) await syncChannelProviderFromRuntime()
+      } catch { /* 标记清理失败不影响本次测试结论 */ }
       const timing = testTiming(completion, firstChunkMs, Date.now() - attemptStart)
       return res.json({
         ok: true,

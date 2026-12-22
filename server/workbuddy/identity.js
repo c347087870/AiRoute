@@ -39,6 +39,10 @@ const NUMERIC_FIELDS = ['desktopReleaseDate', 'desktopCpuCores', 'desktopMemoryS
 
 // 域名字段（须 http(s):// 前缀）
 const URL_FIELDS = ['chatBase', 'billingBase', 'webBase', 'originReferer']
+// 旧版本把 copilot.tencent.com 当默认 chat 域名写进过 identity 配置；官方桌面端
+// 主入口已切到 www.workbuddy.cn（PR #279：copilot 入口 + 旧头集会被判非真实客户端并吊销会话）。
+// 加载时丢弃这个历史默认值，让消费端回落到新的官方默认；真正自定义的地址仍然保留。
+const LEGACY_DEFAULT_CHAT_BASE = 'https://copilot.tencent.com'
 
 // 通用字符串清洗：trim + 长度/控制字符校验，非法返回空串
 function cleanString(v) {
@@ -63,7 +67,10 @@ function normalize(raw) {
   }
   for (const k of URL_FIELDS) {
     const s = cleanString(raw[k])
-    if (s && /^https?:\/\/\S+$/i.test(s)) out[k] = s.replace(/\/+$/, '')
+    if (!s || !/^https?:\/\/\S+$/i.test(s)) continue
+    const clean = s.replace(/\/+$/, '')
+    if (k === 'chatBase' && clean === LEGACY_DEFAULT_CHAT_BASE) continue
+    out[k] = clean
   }
   return out
 }

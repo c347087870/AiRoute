@@ -39,7 +39,7 @@ const CODE_MAP = {
  * 加上一句能照着做的提示，不然用户只能看到 rate limited 以为是限流。
  */
 const CODE_HINT = {
-  captcha_required: '豆包要求人工验证：打开 https://www.doubao.com/chat/ 手动发一句话，过掉验证后再试。',
+  captcha_required: '豆包要求人工验证：点豆包账号行的「去验证」打开验证窗口，在里面发一句话过掉验证后再试（普通浏览器里验证不会同步到 AirRoute 的会话）。',
   invalid_param: '豆包拒绝了请求参数（常见原因是单笔请求过大，插件已自动压缩）。若仍出现，把诊断目录下最新的 json 和 magpie 请求记录一起发到插件仓库（诊断目录位置：插件页的设置里能看到，Windows 默认在 %LOCALAPPDATA%\\magpie-doubao-work-auth\\diagnostics\\）。',
   rate_limited: '豆包侧限流，稍等一会儿再试。',
   checkin_rejected: '签到只能在豆包电脑版完成，网页接口会被服务端拒绝。插件只显示状态，不代签 —— 代签失败会消耗当天额度且无法回滚。',
@@ -122,6 +122,7 @@ function upstreamError(payload, fallbackStatus) {
   const error = new ProviderError(text.slice(0, 500), status, effectiveCode);
   // 只有登录类错误才让 magpie 标记账号；验证码不标记，避免账号被永久停用
   if (ourCode === 'sign_in_required' || ourCode === 'sign_in_expired') error.signIn = 'expired';
+  if (challenge) error.verifyRequired = true;
   // 风控不标 refused。这点踩过坑：
   //
   // 最初的想法是「风控了就别重试，越试封得越久」，于是带 X-Magpie-Refused。

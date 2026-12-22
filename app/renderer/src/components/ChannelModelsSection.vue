@@ -118,6 +118,12 @@
               v-if="group.offlineCount"
             >，已失活 <span class="ch-bad">{{ group.offlineCount }}</span></template>
           </span>
+          <router-link
+            v-if="group.id === 'doubao' && group.unavailableCount"
+            to="/channels"
+            class="cm-verify-link"
+            title="豆包模型不可用常因上游要求人工验证；去渠道账号打开同一会话的验证窗口"
+          >去渠道账号验证 →</router-link>
           <span class="ch-group-actions">
             <AppButton
               variant="secondary"
@@ -272,6 +278,17 @@ onActivated(() => {
   margin-top: 8px;
   font-size: var(--fs-xs);
   color: var(--text-3);
+}
+
+.cm-verify-link {
+  font-size: var(--fs-mini);
+  color: var(--warn-text);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.cm-verify-link:hover {
+  text-decoration: underline;
 }
 
 .ch-strategy-title {

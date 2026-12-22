@@ -1,6 +1,7 @@
 // WorkBuddy 上游 HTTP 客户端：OAuth、token 刷新、聊天转发、签到/余额/模型/成长域调用
 
 const axios = require('axios')
+const crypto = require('crypto')
 const fs = require('fs')
 const http = require('http')
 const https = require('https')
@@ -90,7 +91,7 @@ async function sendEnvelope(cfg) {
 
 // ===== OAuth 设备授权 =====
 
-// OAuth 通用请求头（UA 与 Origin 支持 identity 覆盖）
+// OAuth 通用请求头（国际版沿用原形态；国内版对齐官方 5.13 桌面端，见 oauthCNHeaders）
 function oauthHeaders(opts = {}) {
   const origin = headersMod.originRefererOf(null, opts)
   return {
@@ -103,6 +104,50 @@ function oauthHeaders(opts = {}) {
   }
 }
 
+// 国内版设备授权三端点头族：对齐官方 WorkBuddy 桌面端（5.13.1 实测，口径同 misakano loginsite）：
+// 用桌面端 RPC 族 UA + X-Product/X-Request-ID，不发 Origin/Referer/X-Requested-With；
+// 未登录端点带 x-no-* 哨兵。旧实现用 CLI UA + 浏览器头 + platform=CLI，签出的会话
+// 与真实桌面端不一致，首轮对话后容易被上游风控吊销。
+function oauthCNHeaders(endpoint, accessToken, opts = {}) {
+  const h = {
+    Accept: 'application/json, text/plain, */*',
+    'User-Agent': headersMod.userAgent(null, opts),
+    'X-Product': 'SaaS',
+    'X-Request-ID': crypto.randomBytes(16).toString('hex'),
+    'X-No-User-Id': 'true',
+    'X-No-Enterprise-Id': 'true',
+    'X-No-Department-Info': 'true'
+  }
+  if (endpoint === 'state') {
+    h['Content-Type'] = 'application/json'
+    h['X-Domain'] = 'www.workbuddy.cn'
+    h['X-Custom-Channel-Id'] = 'unknown'
+    h['X-No-Authorization'] = 'true'
+    if (opts.deviceToken) h['X-Device-Token'] = opts.deviceToken
+  } else if (endpoint === 'token') {
+    h['X-No-Authorization'] = 'true'
+  } else if (endpoint === 'account') {
+    h['X-Domain'] = 'www.workbuddy.cn'
+    if (accessToken) h.Authorization = `Bearer ${accessToken}`
+  }
+  return h
+}
+
+// 国内版授权链接补齐真机参数：version 会被授权页转给风控上下文，loginSessionId 是
+// 官方客户端本地生成、只对 platform=workbuddy 透传的登录会话标识（不伪造 device nonce）。
+function decorateCNAuthUrl(raw, opts = {}) {
+  try {
+    const u = new URL(raw)
+    u.searchParams.set('platform', 'workbuddy')
+    const version = headersMod.idv ? headersMod.idv(opts, 'clientVersion') : ''
+    if (!u.searchParams.get('version')) u.searchParams.set('version', version || C.DEFAULT_CLIENT_VERSION)
+    if (!u.searchParams.get('loginSessionId')) u.searchParams.set('loginSessionId', crypto.randomUUID())
+    return u.toString()
+  } catch {
+    return raw
+  }
+}
+
 // 步骤①：取授权 URL
 // 取链接的主机决定授权页品牌：国内版挂官网域（workbuddy.cn），国际版仍走 chatBase（workbuddy.ai）。
 // 走 chatBaseCN 覆盖：用户显式指定过 chat 端点时照旧跟随（与其余端点同一口径）
@@ -111,23 +156,26 @@ async function oauthStart(opts = {}) {
   const stateBase = global ? headersMod.chatBaseOf(null, opts) : (opts.chatBaseCN || C.OAUTH_STATE_HOST_CN)
   const data = await sendEnvelope({
     method: 'POST',
-    url: `${stateBase}${C.OAUTH_STATE_PATH}?platform=CLI`,
-    headers: oauthHeaders(global ? opts : { ...opts, originReferer: opts.originReferer || stateBase }),
+    url: `${stateBase}${C.OAUTH_STATE_PATH}?platform=${global ? 'CLI' : 'workbuddy'}`,
+    headers: global
+      ? oauthHeaders(opts)
+      : oauthCNHeaders('state', '', { ...opts, originReferer: opts.originReferer || stateBase }),
     data: {},
     timeoutMs: 30000
   })
   const state = typeof data?.state === 'string' ? data.state : ''
-  const authUrl = typeof data?.authUrl === 'string' ? data.authUrl : ''
-  if (!state || !authUrl) throw new Error('auth state: missing state or authUrl')
-  return { state, authUrl }
+  const rawAuthUrl = typeof data?.authUrl === 'string' ? data.authUrl : ''
+  if (!state || !rawAuthUrl) throw new Error('auth state: missing state or authUrl')
+  return { state, authUrl: global ? rawAuthUrl : decorateCNAuthUrl(rawAuthUrl, opts) }
 }
 
 // 步骤③：取 token（pending 时业务 code != 0）
 async function oauthPollToken(state, opts = {}) {
+  const global = opts.realm === 'global'
   const data = await sendEnvelope({
     method: 'GET',
     url: `${headersMod.chatBaseOf(null, opts)}${C.OAUTH_TOKEN_PATH}?state=${encodeURIComponent(state)}`,
-    headers: oauthHeaders(opts),
+    headers: global ? oauthHeaders(opts) : oauthCNHeaders('token', '', opts),
     timeoutMs: 30000
   })
   const accessToken = typeof data?.accessToken === 'string' ? data.accessToken : ''
@@ -142,11 +190,14 @@ async function oauthPollToken(state, opts = {}) {
 
 // 步骤③b：取账号信息（失败不阻塞登录，返回 null）
 async function oauthFetchAccount(state, accessToken, opts = {}) {
+  const global = opts.realm === 'global'
   try {
     const data = await sendEnvelope({
       method: 'GET',
       url: `${headersMod.chatBaseOf(null, opts)}${C.OAUTH_ACCOUNT_PATH}?state=${encodeURIComponent(state)}`,
-      headers: { ...oauthHeaders(opts), Authorization: `Bearer ${accessToken}` },
+      headers: global
+        ? { ...oauthHeaders(opts), Authorization: `Bearer ${accessToken}` }
+        : oauthCNHeaders('account', accessToken, opts),
       timeoutMs: 30000
     })
     return {

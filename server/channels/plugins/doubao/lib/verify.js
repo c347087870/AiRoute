@@ -22,7 +22,7 @@
  * 不做的事：不模拟点击、不自动发消息、不碰验证码。
  * 那些是把风控当对手，只会让账号被封得更久。
  */
-const {  launchDebugBrowser  } = require('./cdp.js')
+const { cdpForPort, launchDebugBrowser } = require('./cdp.js')
 const CHAT_URL = 'https://www.doubao.com/chat/'
 
 /** 自动开窗是否开启。默认关，只有显式设了 auto 才开。 */
@@ -82,12 +82,17 @@ async function openVerifyWindow(session, { userInitiated = false } = {}) {
   // 把账号的 Cookie 写成浏览器能读的形式。
   // Chrome 的 --user-data-dir 是空目录，不灌 Cookie 打开就是未登录状态，
   // 用户还得再登一次——那就失去"省事"的意义了。
-  const cookies = [...(session.jar?.cookies?.values?.() ?? [])]
+  // session.jar 只有 initialize() 之后才存在；验证窗口常常在首次 ready 之前打开，
+  // 这时直接回退到凭据里保存的 cookies。
+  const jarCookies = [...(session.jar?.cookies?.values?.() ?? [])]
+  const cookies = jarCookies.length ? jarCookies : (session.binding?.cookies || [])
   if (!cookies.length) return { opened: false, reason: '没有可用的 Cookie' }
 
   let browser
   try {
-    browser = await launchDebugBrowser({ url: CHAT_URL })
+    // 先开空白页，灌完同一会话的 Cookie 再导航，避免未登录首屏先生成新的
+    // s_v_web_id / ttwid，把真要验证的那套指纹顶掉。
+    browser = await launchDebugBrowser({ url: 'about:blank' })
   } catch (error) {
     return { opened: false, reason: error.message }
   }
@@ -99,37 +104,50 @@ async function openVerifyWindow(session, { userInitiated = false } = {}) {
   }
 
   openWindows.set(uid, browser)
-  return { opened: true }
+  return { opened: true, port: browser.port }
 }
 
 /** 通过 CDP 把 Cookie 灌进刚开的浏览器 */
 async function writeCookies(port, cookies) {
-  const { readViaDebugPort } = await import('./cdp.mjs')
-  // 先等页面起来
+  const list = cookies
+    .filter((c) => c?.name && c?.domain)
+    .map((c) => {
+      const host = String(c.domain).replace(/^\./, '')
+      const domain = host === 'doubao.com' ? '.doubao.com' : host
+      const rawSame = String(c.sameSite || '').toLowerCase()
+      const sameSite = rawSame === 'none' || rawSame === 'no_restriction'
+        ? 'None'
+        : rawSame === 'strict' ? 'Strict' : 'Lax'
+      const item = {
+        name: c.name,
+        value: c.value ?? '',
+        domain,
+        path: c.path || '/',
+        secure: c.secure ?? true,
+        httpOnly: c.httpOnly ?? false,
+        sameSite,
+      }
+      if (Number(c.expires) > 0) item.expires = Number(c.expires)
+      return item
+    })
+  if (!list.length) throw new Error('没有可用的 Cookie')
+  let session
   for (let i = 0; i < 40; i++) {
     try {
-      const session = await readViaDebugPort(`http://127.0.0.1:${port}`, 'doubao.com')
-      if (session?.send) {
-        // Network.setCookies 需要每个 cookie 有 name/value/domain
-        const list = cookies
-          .filter((c) => c?.name && c?.domain)
-          .map((c) => ({
-            name: c.name,
-            value: c.value ?? '',
-            domain: c.domain,
-            path: c.path || '/',
-            secure: c.secure ?? true,
-            httpOnly: c.httpOnly ?? false,
-            sameSite: c.sameSite || 'Lax',
-          }))
-        if (list.length) await session.send('Network.setCookies', { cookies: list })
-        await session.send('Page.reload', {})
-        return
-      }
+      session = await cdpForPort(port)
+      if (session) break
     } catch { /* 页面还没好，再等等 */ }
     await new Promise((r) => setTimeout(r, 250))
   }
-  throw new Error('浏览器启动超时')
+  if (!session) throw new Error('浏览器启动超时')
+  try {
+    await session.send('Network.enable', {})
+    await session.send('Network.setCookies', { cookies: list })
+    await session.send('Page.enable', {})
+    await session.send('Page.navigate', { url: CHAT_URL })
+  } finally {
+    session.close()
+  }
 }
 
 /**
@@ -168,7 +186,7 @@ function verifyHint(session) {
   if (enabled) {
     return '已尝试为你打开验证窗口；如果没弹出来，手动打开 https://www.doubao.com/chat/ 发一句话即可。'
   }
-  return '打开 https://www.doubao.com/chat/ 发一句话即可解除验证；验证通过后插件会自动探测并恢复。'
+  return '点豆包账号行的「去验证」打开验证窗口，在里面发一句话完成验证；普通浏览器里验证不会同步到 AirRoute 的会话。'
 }
 
 const _internal = { openWindows, userClosed }

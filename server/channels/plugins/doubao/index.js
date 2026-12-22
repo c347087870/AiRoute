@@ -33,6 +33,7 @@ module.exports = {
       checkin: (provider, uid) => Doubao.checkin(uid),
       balance: (provider, uid) => Doubao.balance(uid),
       checkLogin: (provider, uid) => Doubao.checkLogin(uid),
+      verify: (provider, uid) => Doubao.verify(uid),
       refresh: () => Doubao.refresh(),
       setEvents: handlers => Doubao.setEvents(handlers),
       shutdown: () => Doubao.shutdown(),

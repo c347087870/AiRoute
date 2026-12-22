@@ -40,7 +40,7 @@ const MP_TASK_CODES = new Set([
 ])
 const MP_OPEN_DAY_ACTIVITY_ID = 'school_open_day_2026' // 校园日 activityId（与开学季同活动关联）
 
-const DESKTOP_VERSION = '5.11.3' // 桌面指纹版本号（默认值；identity.desktopVersion 可覆盖）
+const DESKTOP_VERSION = C.DEFAULT_DESKTOP_VERSION // 桌面指纹版本号（默认值；identity.desktopVersion 可覆盖）
 const WEB_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36' // Web 事件体浏览器 UA（默认值；identity.webUA 可覆盖）
 
@@ -885,6 +885,15 @@ async function setAppearanceTheme(client, auth, resourceKey, opts) {
   })
 }
 
+// 裸主机名（X-Domain 头要求主机名，不能带 https://）
+function hostOfBase(base) {
+  try {
+    return new URL(base).host
+  } catch {
+    return 'www.workbuddy.cn'
+  }
+}
+
 // 拉取专家市场真实专家列表（expert_actual_use 的 id 必须真实存在）
 async function marketExpertList(client, auth, expertType, opts) {
   const chatBase = headersMod.chatBaseOf(auth, opts)
@@ -892,7 +901,7 @@ async function marketExpertList(client, auth, expertType, opts) {
     Authorization: `Bearer ${(auth && auth.accessToken) || ''}`,
     'Content-Type': 'application/json',
     'User-Agent': headersMod.desktopUA(opts),
-    'X-Domain': chatBase,
+    'X-Domain': hostOfBase(chatBase),
     'X-Product': 'SaaS'
   }
   if (auth && auth.uid) headers['X-User-Id'] = auth.uid
@@ -922,23 +931,28 @@ function mapExpert(raw) {
 async function desktopChatWithExpert(client, auth, expertID, opts) {
   const chatBase = headersMod.chatBaseOf(auth, opts)
   const conversationID = crypto.randomUUID()
-  const headers = {
-    Authorization: `Bearer ${(auth && auth.accessToken) || ''}`,
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream',
-    'User-Agent': headersMod.desktopUA(opts),
-    'X-Domain': chatBase,
-    'X-Product': 'SaaS',
-    'X-User-Id': (auth && auth.uid) || '',
-    'X-Conversation-ID': conversationID,
-    'X-Request-ID': String(Date.now()),
-    'X-Agent-Intent': 'craft',
-    'X-Agent-Type': 'main',
-    'X-IDE-Name': 'WorkBuddy',
-    'X-IDE-Type': 'WorkBuddy',
-    'X-IDE-Version': idOf(opts, 'desktopVersion', DESKTOP_VERSION),
-    'x-codebuddy-request': '1'
-  }
+  // CN chat 必须与官方桌面端同形（极简头集）：这里以前直接发桌面事件头族，
+  // 带 X-IDE-* / X-Conversation-* / x-codebuddy-request，同样会被判非真实客户端
+  // 导致整个账号会话被吊销。国际版保持原形态。
+  const headers = headersMod.isGlobalAccount(auth, opts)
+    ? {
+        Authorization: `Bearer ${(auth && auth.accessToken) || ''}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'User-Agent': headersMod.desktopUA(opts),
+        'X-Domain': hostOfBase(chatBase),
+        'X-Product': 'SaaS',
+        'X-User-Id': (auth && auth.uid) || '',
+        'X-Conversation-ID': conversationID,
+        'X-Request-ID': String(Date.now()),
+        'X-Agent-Intent': 'craft',
+        'X-Agent-Type': 'main',
+        'X-IDE-Name': 'WorkBuddy',
+        'X-IDE-Type': 'WorkBuddy',
+        'X-IDE-Version': idOf(opts, 'desktopVersion', DESKTOP_VERSION),
+        'x-codebuddy-request': '1'
+      }
+    : headersMod.chatHeaders(auth, {}, opts)
   if (expertID) headers['X-Expert-Id'] = expertID
   const body = {
     model: 'fast-model',

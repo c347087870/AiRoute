@@ -1186,6 +1186,14 @@ function applyErrorPolicy(r, uid, err, model) {
 async function handleGatewayUnauthorized(r, auth, err) {
   const pool = r.pool
   const uid = auth.uid
+  // APISIX/openresty 边缘 HTML 401 虽常带 "invalid_token / Session has been revoked"
+  // 的 WWW-Authenticate，但实证是请求形态被风控拒绝，不是凭证失效（同 TraeWorkAssistant
+  // PR #279）：直接短退避、不禁用账号、不触发 refresh（避免无谓轮换 RT）。
+  if (errMod.isEdgeHtml401(err.status, err.body)) {
+    pool.cooldown(uid, pool.COOL_SOFT, jitterDuration(30000), '网关 401（边缘 HTML，按请求形态风控拒绝处置）')
+    r.pushLog('chat', `网关边缘 HTML 401 → 短退避 30s，不禁用账号、不轮换 RT uid=${uid.slice(0, 8)}`, 'warn')
+    return false
+  }
   const revoked = errMod.isSessionRevoked(err.wwwAuthenticate)
 
   if (!revoked) {
