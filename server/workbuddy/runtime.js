@@ -28,6 +28,13 @@ let rt = null
 // 账号操作运行态（uid → 动作名；进程内状态，供面板显示「保活中」等）
 const runningActions = new Map()
 
+// 网关 401 的 refresh 求证节流（uid → { at, dead }）：同一账号 5 分钟内只求证一次，
+// 避免「裸 401 → refresh」在轮转里被反复触发把 refresh 端点打爆。
+// dead 记上次求证结论：求证通过 / 未果 → false（窗口内再 401 不重复求证，也**不判死**）；
+// refresh 判死 → true（窗口内再 401 直接禁用）。
+const gateway401VerifyAt = new Map()
+const GATEWAY_401_VERIFY_TTL_MS = 5 * 60 * 1000
+
 // 关停运行时：导入配置/账号后要按新文件重新 init，否则池里还是旧账号。
 // 与 __resetForTest 同一步骤，但语义是生产用的 —— 停定时器后再让 init 重建。
 function shutdown() {
@@ -152,7 +159,9 @@ function init(opts = {}) {
     },
     logins: new Map(), // OAuth state → { created }
     loginTTL: 15 * 60 * 1000,
-    wafIpGate: wafipMod.createWafIpGate(opts.poolConfig?.wafIp || {}) // WAF IP 级 fail-fast 门
+    wafIpGate: wafipMod.createWafIpGate(opts.poolConfig?.wafIp || {}), // WAF IP 级 fail-fast 门
+    // 网关 401 fail-fast 门（口径同 WAF：短窗多号命中即终止轮转，不再逐号刷 401）
+    gateway401Gate: wafipMod.createWafIpGate(opts.poolConfig?.gateway401 || C.GATEWAY_401)
   }
 
   // 成长任务执行器（一键完成：事件上报 + 真实对话 + 自动领奖）
@@ -451,12 +460,45 @@ async function refreshTokenFor(r, auth) {
       }
       return { ok: true }
     }
-    if (res.kind === errMod.ERR_KIND.SESSION_DEAD) {
-      // refresh 失效但 AT 仍有效：账号还能用，不计死、不罚号。
-      // 顺手把历史计数清零（落盘），否则下次真失败会被旧计数推到阈值。
+    if (res.kind === errMod.ERR_KIND.SESSION_DEAD || res.kind === errMod.ERR_KIND.GATEWAY_UNAUTHORIZED || res.revoked) {
+      // refresh 失效：AT 的 JWT 还没过期 ≠ 会话活着——上游可以随时吊销会话
+      // （实测 3 个国内号 AT exp 在 2027 年，但网关一律 401 invalid_token /
+      // Session has been revoked）。用一次只读探针（余额端点）确认 AT 是否仍被接受：
+      //   探针通过 → 保留账号（历史实测：refresh 恒回 12153 但 AT 仍可用）
+      //   探针被网关拒 → 会话已作废，只能重新登录
+      if (res.revoked) {
+        // 上游在 refresh 响应里显式声明吊销：权威证据，不必再探针求证
+        r.pool.disable(auth.uid, '会话已被上游吊销（refresh 显式声明 externalRevocation / refresh token revoked），需重新登录')
+        r.log(`workbuddy: keepalive uid=${auth.uid} refresh 显式声明吊销 — 已禁用，需重新登录`)
+        return { ok: false, kind: errMod.ERR_KIND.GATEWAY_UNAUTHORIZED, message: '会话已被上游吊销，需重新登录' }
+      }
       if (authMod.atStillValid(auth)) {
-        r.pool.clearSessionDead(auth.uid)
-        r.log(`workbuddy: keepalive uid=${auth.uid} refresh 失败但 AT 仍有效，保留账号`)
+        const probe = await client.userResource(auth, rtOpts(r, auth))
+        if (probe.ok) {
+          r.pool.clearSessionDead(auth.uid)
+          r.log(`workbuddy: keepalive uid=${auth.uid} refresh 失败但 AT 探针通过，保留账号`)
+          return { ok: true, kept: true }
+        }
+        if (probe.kind === errMod.ERR_KIND.GATEWAY_UNAUTHORIZED || probe.kind === errMod.ERR_KIND.SESSION_DEAD) {
+          const revoked = errMod.isSessionRevoked(probe.wwwAuthenticate)
+          const thresholdHit = r.pool.noteSessionDead(auth.uid)
+          if (revoked || thresholdHit) {
+            r.pool.disable(
+              auth.uid,
+              revoked
+                ? '会话已被上游吊销（invalid_token / Session has been revoked），需重新登录'
+                : 'refresh 失效且 AT 被网关拒绝，会话已失效，需重新登录'
+            )
+            r.log(`workbuddy: keepalive uid=${auth.uid} 会话已被上游吊销 — 已禁用，需重新登录`)
+          }
+          return {
+            ok: false,
+            kind: errMod.ERR_KIND.GATEWAY_UNAUTHORIZED,
+            message: revoked || thresholdHit ? '会话已被上游吊销，需重新登录' : 'AT 被网关拒绝（refresh 亦失效），累计达阈值后禁用'
+          }
+        }
+        // 探针因别的原因失败（网络 / 5xx）：无法判定，保留账号不误杀
+        r.log(`workbuddy: keepalive uid=${auth.uid} refresh 失败且探针未判定（${probe.message || ''}），保留账号`)
         return { ok: true, kept: true }
       }
       if (r.pool.noteSessionDead(auth.uid)) {
@@ -689,6 +731,7 @@ async function forwardChat(opts) {
   const tried = new Set()
   let lastError = null
   let wafIpBlocked = false // WAF IP 级判定后终止轮转
+  let gateway401Blocked = false // 网关 401 网关级判定后终止轮转
   // 模型上下文窗口与输出上限（所有尝试共用；请求级错误分支与管线都要用）
   const caps = modelCapsOf(r, model, pickRealm)
   // 上游报告上下文过长 → 下次尝试改用激进裁剪比例（0 表示用默认比例）
@@ -746,10 +789,21 @@ async function forwardChat(opts) {
               : '模型级限流中'
           })()
         : ''
+      // 会话被上游吊销、正在等重新登录的账号数：池里看着有号、实际全不可用——
+      // 把真实原因透出来，别让「no healthy account」把「需重新登录」掩盖成网关故障
+      const revokedCount = r.pool
+        .list()
+        .filter(s => (!pickRealm || s.realm === pickRealm) && s.disabled && /重新登录/.test(String(s.disabledReason || '')))
+        .length
+      const allRevoked = revokedCount > 0 && revokedCount >= diag.total
       const err = new Error(
         modelBlocked
           ? `模型 ${model} 在${realmLabel}账号池中不可用（${rateLimitOnly ? rateLimitHint : '该后端无此模型、账号类型无权限或模型级限流'}），请切换其他模型`
-          : `${realmLabel}账号池中${errMod.NO_HEALTHY_HINT}`
+          : revokedCount > 0
+            ? allRevoked
+              ? `${realmLabel}账号池中全部 ${revokedCount} 个账号会话已被上游吊销，需重新登录`
+              : `${realmLabel}账号池中 ${revokedCount} 个账号会话已被上游吊销，需重新登录（其余账号当前不可用）`
+            : `${realmLabel}账号池中${errMod.NO_HEALTHY_HINT}`
       )
       err.code = modelBlocked ? 'model_unavailable' : errMod.NO_HEALTHY_CODE
       // 仅限流：客户端该等重置而不是换模型；也不计入模型连续失败（见 router 判据）
@@ -762,7 +816,9 @@ async function forwardChat(opts) {
       // gateway_hint：模型级受限给「换模型」指向；账号级给本地调度提示
       err.gatewayHint = modelBlocked
         ? errMod.gatewayHint(errMod.ERR_KIND.MODEL_BLOCKED, '', hintCtx)
-        : errMod.noHealthyAccountHint()
+        : revokedCount > 0
+          ? 'upstream revoked these account sessions (invalid_token); re-login the accounts in the WorkBuddy panel'
+          : errMod.noHealthyAccountHint()
       r.pushLog('chat', `请求失败：${err.message}（账号诊断：总 ${diag.total} / 可用 ${diag.healthy} / 冷却 ${diag.cooling} / 模型受限 ${diag.modelCooled}（其中限流 ${diag.modelRateLimited}）/ 禁用 ${diag.disabled}）`, 'warn')
       throw err
     }
@@ -804,6 +860,13 @@ async function forwardChat(opts) {
         clientIP: opts.clientIP,
         meta: chatMeta
       })
+      if (upstreamRes.entrySwitched) {
+        r.pushLog(
+          'chat',
+          `入口故障切换成功：${upstreamRes.entrySwitched.from} → ${upstreamRes.entrySwitched.to}（前门基础设施错误，换备用入口重发）`,
+          'warn'
+        )
+      }
 
       // ===== 成功路径 =====
       r.pool.noteSuccess(auth.uid)
@@ -892,6 +955,9 @@ async function forwardChat(opts) {
       }
     } catch (err) {
       releaseHeld()
+      if (err.entrySwitched) {
+        r.pushLog('chat', `入口故障切换后仍失败：${err.entrySwitched.from} → ${err.entrySwitched.to}`, 'warn')
+      }
 
       // 用量/积分统计：每次尝试（失败）都记一条（ok=false，err 计数 +1）
       recordUsageAttempt(r, { auth, model, rate: modelRate, startedAt: attemptStarted, ok: false, delta: null })
@@ -955,6 +1021,12 @@ async function forwardChat(opts) {
         r.pushLog('chat', 'WAF IP 级拦截判定（60s 窗内多个账号被拦）→ 终止本次轮转，等待窗口自然解除', 'warn')
       }
 
+      // 网关 401（AT 被边缘网关拒绝）：按上游声明分流——明确吊销即判死待重登，
+      // 裸 401 先 refresh 求证；多号接连命中则终止轮转交由上层回退
+      if (kind === errMod.ERR_KIND.GATEWAY_UNAUTHORIZED && !gateway401Blocked) {
+        gateway401Blocked = await handleGatewayUnauthorized(r, auth, err)
+      }
+
       // 上游队列满载（6021 queue.full）：渠道级容量事件，换任何账号都撞同一堵墙。
       // 不轮转、不透传「账号错误」，直接把上游原文抛给客户端按退避重试。
       if (kind === errMod.ERR_KIND.UPSTREAM_BUSY) {
@@ -984,8 +1056,8 @@ async function forwardChat(opts) {
       lastError = err
       r.pushLog('chat', `换号重试 model=${model} uid=${auth.uid.slice(0, 8)} kind=${kind} ${errMsgOf(err)}`)
       // 轮转退避：base·2^n 封顶 8s，±25% 抖动；
-      // 客户端断开（isAborted）或 IP 级 WAF 判定时立即停止轮转
-      if (wafIpBlocked || !(await sleepCancellable(backoffAfter(attempt), opts.isAborted))) break
+      // 客户端断开（isAborted）或 IP 级 WAF / 网关级 401 判定时立即停止轮转
+      if (wafIpBlocked || gateway401Blocked || !(await sleepCancellable(backoffAfter(attempt), opts.isAborted))) break
     }
   }
 
@@ -1051,6 +1123,10 @@ function applyErrorPolicy(r, uid, err, model) {
         pool.disable(uid, '12153 session dead (连续 3 次)')
       }
       return
+    case errMod.ERR_KIND.GATEWAY_UNAUTHORIZED:
+      // 网关 401 已在 chat() 的 catch 里按「吊销声明 / refresh 求证」分流处置，
+      // 这里不重复罚号（默认分支会 noteFailures 把账号计成失败）
+      return
     case errMod.ERR_KIND.NOT_FOUND:
       pool.cooldown(uid, pool.COOL_SOFT, C.POOL_DEFAULTS.notFoundCooldownMs, 'upstream 404')
       return
@@ -1095,6 +1171,79 @@ function applyErrorPolicy(r, uid, err, model) {
     default:
       pool.noteFailures(uid)
   }
+}
+
+// 网关 401（边缘网关拒绝 AT）处置。
+//   · 上游明确声明 invalid_token + Session has been revoked → 会话已作废，RT 必然也失效，
+//     只能重新登录：立即禁用，不让死号留在池里每轮白打一次 401。
+//   · 裸 401（无声明）→ 可能是网关瞬时拦截：先 refresh 求证。refresh 成功 = token 本身
+//     没问题，短退避后继续轮转、不推进软冷却 streak；refresh 判死 = 会话作废。
+//     口径同 misakano7545/workbuddy2api-panel 的 VerifySessionAlive（2026-10-24 实案：
+//     一律判死会误杀被网关瞬时拦截的账号——那批号 revive 后立刻恢复连续 200）。
+//     refresh 侧的判死只认两类：显式吊销标记（externalRevocation / refresh token revoked，
+//     同 workbuddy2api-hub #199）或 refresh 自身也回会话失效 / 网关 401。
+// 返回 true 表示应终止本次轮转（短窗内多个不同账号接连被拒 = 网关级拦截）。
+async function handleGatewayUnauthorized(r, auth, err) {
+  const pool = r.pool
+  const uid = auth.uid
+  const revoked = errMod.isSessionRevoked(err.wwwAuthenticate)
+
+  if (!revoked) {
+    const now = Date.now()
+    const last = gateway401VerifyAt.get(uid)
+    if (last && now - last.at <= GATEWAY_401_VERIFY_TTL_MS) {
+      if (!last.dead) {
+        // 窗口内已求证过（通过或未果）：不重复打 refresh，按瞬时拦截短退避，绝不判死
+        pool.cooldown(uid, pool.COOL_SOFT, jitterDuration(30000), 'gateway 401（近期已求证，按网关瞬时拦截处置）')
+        r.pushLog('chat', `网关 401 落在求证节流窗内（上次结论：未判死）→ 短退避不罚号 uid=${uid.slice(0, 8)}`, 'warn')
+        return false
+      }
+      // 上次求证已判死 → 落到下面禁用
+    } else {
+      // 先落一条「未判死」占位：求证期间同号再撞 401 不会并发再打一次 refresh
+      gateway401VerifyAt.set(uid, { at: now, dead: false })
+      let res
+      try {
+        res = await client.refreshToken(auth, rtOpts(r, auth))
+      } catch (e) {
+        res = { ok: false, kind: errMod.ERR_KIND.CLIENT, error: e.message }
+      }
+      if (res.ok) {
+        // 求证通过：token 本身没问题，是网关瞬时拦截。短退避、不罚号（不推进 softStreak）
+        pool.clearSessionDead(uid)
+        if (res.changed) {
+          try {
+            authMod.saveAtomic(auth)
+          } catch (e) {
+            r.log(`workbuddy: 凭证落盘失败 uid=${uid}: ${e.message}`)
+          }
+        }
+        pool.cooldown(uid, pool.COOL_SOFT, jitterDuration(30000), 'gateway 401（refresh 求证通过，网关瞬时拦截）')
+        r.pushLog('chat', `网关 401 无吊销声明 → refresh 求证通过，判为网关瞬时拦截：短退避 30s 不罚号 uid=${uid.slice(0, 8)}`, 'warn')
+        return false
+      }
+      // 判死条件：refresh 显式声明吊销（权威），或 refresh 也回会话失效 / 网关 401。
+      // 其余失败（网络 / 5xx / 单纯 invalid_grant）无法判定，不判死、短退避。
+      const dead = res.revoked || res.kind === errMod.ERR_KIND.SESSION_DEAD || res.kind === errMod.ERR_KIND.GATEWAY_UNAUTHORIZED
+      if (!dead) {
+        pool.cooldown(uid, pool.COOL_SOFT, jitterDuration(30000), 'gateway 401（refresh 求证未果）')
+        r.pushLog('chat', `网关 401 → refresh 求证未果（${res.kind || 'unknown'}），不判死、短退避 uid=${uid.slice(0, 8)}`, 'warn')
+        return false
+      }
+      gateway401VerifyAt.set(uid, { at: now, dead: true })
+    }
+  }
+
+  // 会话已作废：只能重新登录
+  pool.disable(
+    uid,
+    revoked
+      ? '会话已被上游吊销（invalid_token / Session has been revoked），需重新登录'
+      : '网关 401 且 refresh 求证失败，会话已失效，需重新登录'
+  )
+  r.pushLog('chat', `账号会话已被上游吊销 → 禁用并等待重新登录 uid=${uid.slice(0, 8)}`, 'warn')
+  // 多号接连命中 → 网关级拦截，终止轮转交由上层回退（口径同 WAF IP 级门）
+  return r.gateway401Gate.noteWaf(uid)
 }
 
 // ±25% 均匀抖动
@@ -2149,5 +2298,6 @@ module.exports = {
     if (rt && rt.scheduler && typeof rt.scheduler.stop === 'function') rt.scheduler.stop()
     if (rt && rt.session && typeof rt.session.stopGC === 'function') rt.session.stopGC()
     rt = null
+    gateway401VerifyAt.clear()
   }
 }

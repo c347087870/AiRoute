@@ -8,9 +8,12 @@
       <StatusBadge :online="isOnline" />
     </div>
 
-    <div class="nav-items">
-      <template v-for="item in navItems" :key="item.path || item.key">
+    <!-- 一级平铺：入口一共 9 个，再套一层分组只会多一次展开/收起的点击，
+         想找哪一页顺着扫一遍就到。顺序按日常使用排：先看状态 → 登录账号 → 管模型 → 查日志 → 进阶 → 帮助 → 系统 -->
+    <div class="nav-list">
+      <template v-for="item in navItems" :key="item.path || item.action">
         <router-link
+          v-if="item.path"
           :to="item.path"
           class="nav-item"
           :class="{ active: isItemActive(item) }"
@@ -18,59 +21,21 @@
           <span class="nav-icon"><AppIcon :name="item.icon" /></span>
           <span class="nav-label">{{ item.label }}</span>
         </router-link>
-      </template>
-
-      <!-- 新手引导：不是一个页面（没有路由），点了直接开全屏引导浮层。
-          跳过或走完引导后它仍然留在这里 —— 用户下次想复习流程时不必去设置页找 -->
-      <button class="nav-item nav-action" @click="startOnboarding(0)">
-        <span class="nav-icon"><AppIcon name="onboarding" /></span>
-        <span class="nav-label">新手引导</span>
-      </button>
-
-      <!-- 高级功能：整个菜单的最后一项。低频但要保留入口的页面收在这里，
-          放最后可以让上面几个日常入口保持连续，不用先往下滚一段 -->
-      <div class="nav-group">
-        <button
-          class="nav-item nav-parent"
-          :class="{ active: isGroupActive(advancedGroup) }"
-          :aria-expanded="!!openGroups[advancedGroup.key]"
-          @click="toggleGroup(advancedGroup.key)"
-        >
-          <span class="nav-icon"><AppIcon :name="advancedGroup.icon" /></span>
-          <span class="nav-label">{{ advancedGroup.label }}</span>
-          <span class="nav-arrow" :class="{ open: !!openGroups[advancedGroup.key] }">
-            <AppIcon name="chevronDown" />
-          </span>
+        <!-- 没有路由的动作项（新手引导）：点了直接开全屏引导浮层。
+             跳过或走完引导后它仍然留在这里 —— 下次想复习流程不必去设置页找 -->
+        <button v-else class="nav-item nav-action" @click="runAction(item.action)">
+          <span class="nav-icon"><AppIcon :name="item.icon" /></span>
+          <span class="nav-label">{{ item.label }}</span>
         </button>
-        <div v-show="openGroups[advancedGroup.key]" class="nav-children">
-          <router-link
-            v-for="child in advancedGroup.children"
-            :key="child.path"
-            :to="child.path"
-            class="nav-item nav-child"
-            :class="{ active: $route.path === child.path }"
-          >
-            <span class="nav-label">{{ child.label }}</span>
-          </router-link>
-        </div>
-      </div>
+      </template>
     </div>
 
     <div class="sidebar-footer">
       <div v-if="showUpdate" class="update-bar" :class="{ busy }" @click="onUpdateClick">
         {{ updateText }}
       </div>
+      <!-- 页脚只留主题切换：设置有独立的一级入口，不再藏一个齿轮 -->
       <div class="footer-row">
-        <!-- 系统设置收在左下角，只留一个齿轮图标：低频入口不该占侧边栏一整行 -->
-        <router-link
-          to="/settings"
-          class="footer-icon-btn"
-          :class="{ active: route.path === '/settings' }"
-          title="系统设置"
-          aria-label="系统设置"
-        >
-          <AppIcon name="settings" />
-        </router-link>
         <div class="theme-switch" role="group" aria-label="主题">
           <button
             v-for="item in themeOptions"
@@ -90,7 +55,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import StatusBadge from './StatusBadge.vue'
 import AppIcon from './AppIcon.vue'
@@ -120,48 +85,28 @@ const themeOptions = [
 
 const navItems = [
   { path: '/dashboard', label: '状态面板', icon: 'dashboard' },
-  // 免费账号已经并进渠道账号页当第三个 Tab；/workbuddy 作为它的子页面保留，
-  // 但侧边栏不再单独占一项，所以这里用 alsoActive 让子页面期间「渠道账号」保持高亮
+  // /workbuddy 是渠道账号的子页面（back: true），侧栏不单独占一项，
+  // 用 alsoActive 让子页面期间「渠道账号」保持高亮
   { path: '/channels', label: '渠道账号', icon: 'channels', alsoActive: ['/workbuddy'] },
-  // 日志与用量合并为一级入口：请求日志 / 用量趋势 / 积分消耗在同一个页面的 tab 里
-  { path: '/usage', label: '日志与用量', icon: 'logs' },
-  // 模型来源（Provider 管理）从「高级功能」提到一级：登录渠道之后要看的就是
-  // 「现在有哪些模型、每个模型用什么档位」，属日常动作，不该再点开一层分组
   { path: '/providers', label: '模型来源', icon: 'source' },
-  { path: '/tutorial', label: '使用教程', icon: 'tutorial' }
+  // 请求日志 / 用量趋势 / 积分消耗在同一个页面的 tab 里
+  { path: '/usage', label: '日志与用量', icon: 'logs' },
+  { path: '/routing', label: '路由规则', icon: 'route' },
+  { path: '/benchmark', label: '模型测分', icon: 'benchmark' },
+  { path: '/tutorial', label: '使用教程', icon: 'tutorial' },
+  { action: 'onboarding', label: '新手引导', icon: 'onboarding' },
+  { path: '/settings', label: '系统设置', icon: 'settings' }
 ]
 
-// 「高级功能」分组单独放在菜单末尾：低频但需要保留入口的页面收进这里，
-// 放最后可以让上面几个日常入口保持连续
-const advancedGroup = {
-  key: 'advanced',
-  label: '高级功能',
-  icon: 'advanced',
-  children: [
-    { path: '/routing', label: '路由规则' },
-    { path: '/benchmark', label: '模型测分' }
-  ]
-}
-
-// 分组展开状态：默认全收起，但当前路由落在某组内时必须展开 ——
-// 否则用户直接进 /routing 会看不到自己所在的菜单项
 const route = useRoute()
-const openGroups = ref({})
-const isGroupActive = group => group.children.some(child => child.path === route.path)
 
 // 一级项除了自身路径，还可能「代表」几个子页面（例如 /workbuddy 挂在渠道账号下）
 const isItemActive = item =>
   route.path === item.path || (item.alsoActive || []).includes(route.path)
 
-function syncGroupWithRoute() {
-  if (isGroupActive(advancedGroup)) openGroups.value[advancedGroup.key] = true
+function runAction(action) {
+  if (action === 'onboarding') startOnboarding(0)
 }
-
-function toggleGroup(key) {
-  openGroups.value[key] = !openGroups.value[key]
-}
-
-watch(() => route.path, syncGroupWithRoute, { immediate: true })
 
 // 更新功能共享状态（发现新版本时底部显示更新提示条）
 const { info, busy, stageText, installError, supported, downloaded, initUpdate, oneClickUpdate } = useUpdate()
@@ -205,8 +150,8 @@ onMounted(() => {
 
 <style scoped>
 .sidebar {
-  width: 244px;
-  min-width: 244px;
+  width: var(--sidebar-w);
+  min-width: var(--sidebar-w);
   background: var(--bg-card);
   border-right: 1px solid var(--border-1);
   display: flex;
@@ -240,21 +185,21 @@ onMounted(() => {
   display: block;
 }
 
-/* 侧栏菜单是全站唯一的「大号菜单」：36px 高、13px 字，比紧凑的小号按钮大一档，
-   扫视整列时不会挤成一片 */
-.nav-items {
+/* 菜单区自己滚：窗口矮的时候不该把页脚的主题切换顶出屏幕 */
+.nav-list {
   flex: 1;
-  padding: 16px 10px;
+  overflow-y: auto;
+  padding: 12px 10px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
 }
 
 .nav-item {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 40px;
+  height: 38px;
   padding: 0 12px;
   border-radius: var(--radius-md);
   color: var(--text-2);
@@ -284,60 +229,15 @@ onMounted(() => {
   justify-content: center;
 }
 
-/* 一级分组标题：是按钮而不是链接（本身没有页面），需要抹掉 button 默认样式 */
-.nav-parent {
-  width: 100%;
-  background: transparent;
-  font-family: inherit;
-  text-align: left;
-}
-
-/* 「新手引导」：动作按钮与导航项同一套外观。button 默认居中、
-   自带字重与内边距，这里全部对齐 .nav-item 的链接，否则它比上面几项矮一截 */
+/* 动作按钮与导航项同一套外观。button 默认居中、自带字重与内边距，这里全部对齐链接 */
 .nav-action {
   width: 100%;
   background: transparent;
+  border: none;
   font-family: inherit;
   font-size: 14px;
   text-align: left;
-}
-
-.nav-arrow {
-  margin-left: auto;
-  width: 16px;
-  height: 16px;
-  flex: none;
-  color: var(--text-3);
-  transition: transform 0.15s;
-}
-
-.nav-arrow.open {
-  transform: rotate(180deg);
-}
-
-/* 二级菜单：左侧竖线 + 缩进表示层级，子项不再带图标（220px 宽放不下） */
-.nav-children {
-  margin: 2px 0 2px 26px;
-  padding-left: 8px;
-  border-left: 1px solid var(--border-2);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-/* 二级项比一级略矮一档，字号同样取 13px */
-.nav-child {
-  height: 36px;
-  padding: 0 12px;
-  font-size: 13px;
-}
-
-/* 当前路由落在组内时，父项只变色不铺底色：底色留给真正所在的子项，
-   否则父项和子项会同时高亮成两块 */
-.nav-parent.active {
-  background: transparent;
-  color: var(--text-1);
-  font-weight: 500;
+  cursor: pointer;
 }
 
 .sidebar-footer {
@@ -371,45 +271,10 @@ onMounted(() => {
   cursor: default;
 }
 
-/* 底部一行：左边设置图标，右边主题切换 */
 .footer-row {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-/* 设置齿轮：与主题切换同高的方形图标按钮 */
-.footer-icon-btn {
-  width: 32px;
-  height: 32px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-1);
-  background: var(--bg-hover);
-  color: var(--text-2);
-  text-decoration: none;
-  transition: all 0.15s;
-}
-
-/* 齿轮图标固定 18px：AppIcon 默认撑满父容器，会把线宽一起放大 */
-.footer-icon-btn :deep(.app-icon) {
-  width: 18px;
-  height: 18px;
-}
-
-.footer-icon-btn:hover {
-  color: var(--text-1);
-  background: var(--bg-card);
-}
-
-.footer-icon-btn.active {
-  color: var(--text-1);
-  background: var(--bg-card);
-  border-color: var(--border-2);
-  box-shadow: var(--shadow-card);
 }
 
 /* 主题切换：三格分段按钮（跟随系统 / 亮色 / 暗色） */
@@ -434,6 +299,7 @@ onMounted(() => {
   line-height: 1;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
+  cursor: pointer;
 }
 
 .theme-btn:hover {

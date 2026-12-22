@@ -1125,6 +1125,17 @@ function isAccountRestrictedError(body) {
   return text.includes('账号存在异常') || text.includes('已被限制使用') || /"code"\s*:\s*11140(?![0-9])/.test(text)
 }
 
+// 续期被上游**明确拒绝**（令牌失效 / 吊销）才算「这个号只能重新登录」。
+// 只有这类结论才允许停用账号：网络错误、429、5xx 都可能只是瞬时抖动，
+// 拿它们停号会把好号永久钉死（要人工去面板启用），而抖动过去后它本来还能用。
+// 400 必须正文点名令牌/授权失效才算 —— 参数错误、限流同样会走 400。
+function isRefreshRejected(status, body) {
+  const code = Number(status) || 0
+  if (code === 401 || code === 403) return true
+  if (code !== 400) return false
+  return /invalid[_ -]?(token|grant|refresh)|token[_ -]?(invalid|expired|revoked)|expired|revoked|unauthorized|授权(已)?(失效|过期)|令牌(已)?(失效|过期)|重新登录/i.test(errorText(body))
+}
+
 // 返回 { action: 'retry'|'switch'|'fatal', delayMs, rateLimited?, restrict? }
 // attempt：同一账号已尝试次数（0 = 第一次失败后的决策）
 function retryPlan(status, body, attempt = 0, retryAfterSeconds = 0) {
@@ -1229,6 +1240,23 @@ function pickByStrategy(entries, { strategy = 'order', now = Date.now(), seed = 
 const ROTATABLE_STREAM_ERROR = 1005
 const ROTATABLE_STREAM_ERRORS = new Set([1005, 4008, 4011])
 
+// 限流冷却分级：429 / 4011 绝大多数是「这一分钟的并发超了」，一律锁 1 小时等于把好号
+// 也钉死。口径对齐参考实现（trae2api-hub 120s、gpt-load 1min、
+// TRAE2API-hardened max(60s, Retry-After)）：
+//   · 上游给了 Retry-After → 按它来，夹在 [60s, 6h]
+//   · 没给 → 60s 起，连续命中逐级加倍：60s → 2m → 5m → 15m → 1h 封顶
+// hits 由调用方按「10 分钟内再命中算连续」累加，成功一次即清零。
+const RATE_LIMIT_TIERS_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000, 60 * 60 * 1000]
+const RATE_LIMIT_RETRY_AFTER_MAX_MS = 6 * 3600 * 1000
+
+function rateLimitWindowMs(hits, retryAfterMs = 0) {
+  if (retryAfterMs > 0) {
+    return Math.min(Math.max(retryAfterMs, RATE_LIMIT_TIERS_MS[0]), RATE_LIMIT_RETRY_AFTER_MAX_MS)
+  }
+  const level = Math.min(Math.max(1, Math.floor(hits) || 1), RATE_LIMIT_TIERS_MS.length)
+  return RATE_LIMIT_TIERS_MS[level - 1]
+}
+
 module.exports = {
   AGENT_HOST,
   UG_HOST,
@@ -1254,6 +1282,7 @@ module.exports = {
   credentialExpiresAtMs,
   isExpired,
   isRefreshable,
+  rateLimitWindowMs,
   displayName,
   soloHeaders,
   oauthHeaders,
@@ -1293,6 +1322,7 @@ module.exports = {
   isThinkingSignatureError,
   isCreditExhaustedError,
   isAccountRestrictedError,
+  isRefreshRejected,
   nextQuotaReset,
   pickByStrategy,
   poolScore,

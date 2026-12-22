@@ -82,7 +82,7 @@
             还没有可用模型。先回上一步登录渠道，再来选。
           </div>
           <template v-else>
-            <!-- 与「渠道账号 → 模型」页同一套：全量目录 + 开启实底 / 关闭虚线灰字。
+            <!-- 与「模型来源」页同一套：全量目录 + 开启实底 / 关闭虚线灰字。
                  写入口同一套（渠道包 disabledModels / WorkBuddy 启用清单），
                  不在这里另存一份状态 -->
             <div v-for="group in modelGroups" :key="group.id" class="ob-model-group">
@@ -503,7 +503,7 @@ const busyRef = ref('')
 // 目录加载中：期间不判「没有可用模型」，避免警告条闪现
 const modelLoading = ref(false)
 
-// 具体模型的来源分组。与「渠道账号 → 模型」页同一套口径：全量目录 =
+// 具体模型的来源分组。与「模型来源」页同一套口径：全量目录 =
 // 渠道包 model.list + WorkBuddy 上游清单，disabled 由启用清单相减得到 ——
 // 渠道源配置里只装已开启的模型，靠它列不出被关掉的那些
 const CHANNEL_GROUP_NAMES = {
@@ -514,7 +514,7 @@ const CHANNEL_GROUP_NAMES = {
   qodercn: 'Qoder 国内版'
 }
 
-// 组顺序与渠道模型页一致：WorkBuddy 两区在前，其余按渠道 id
+// 组顺序与模型来源页一致：WorkBuddy 两区在前，其余按渠道 id
 const CHANNEL_GROUP_ORDER = ['workbuddy', 'workbuddy-global', 'trae', 'qoder', 'qodercn']
 
 // 全量目录（含已关闭的模型）。组内模型行 { id, name, disabled, ref }，
@@ -551,7 +551,7 @@ async function loadModelCatalog() {
     })
   )
 
-  // WorkBuddy 两区：上游全量 + 启用清单相减（与渠道模型页的 loadWorkbuddyModels 同口径）
+  // WorkBuddy 两区：上游全量 + 启用清单相减（与模型来源页的 loadWorkbuddyModels 同口径）
   const enabledIds = {}
   await Promise.allSettled(
     Object.entries(WB_REGION_OF_GROUP).map(async ([group, region]) => {
@@ -618,7 +618,7 @@ function enabledIdsOf(group) {
 
 // 勾选 / 取消一个模型：先改本地目录行的 disabled（界面即时反馈），
 // 再把这一组的完整启用清单写回后端
-//（传完整清单，未勾的全部关闭 —— 与「渠道账号 → 模型」页的开关同一语义）
+//（传完整清单，未勾的全部关闭 —— 与「模型来源」页的开关同一语义）
 async function toggleModel(refKey) {
   if (busyRef.value) return
   busyRef.value = refKey
@@ -1018,7 +1018,7 @@ watch(stepIndex, () => loadStepData(), { immediate: true })
   background: var(--primary-hover);
 }
 
-/* 模型选择：与「渠道账号 → 模型」页同一套样式 —— 开启实底实线、关闭虚线灰字，
+/* 模型选择：与「模型来源」页同一套样式 —— 开启实底实线、关闭虚线灰字，
    那边是一排一排的小胶囊，这里保持一致，用户的眼动不用换。 */
 .ob-model-group {
   padding-top: 10px;
@@ -1075,7 +1075,7 @@ watch(stepIndex, () => loadStepData(), { immediate: true })
   border-color: var(--primary);
 }
 
-/* 开启中：实底实线（与渠道模型页 .ch-model 一致）；
+/* 开启中：实底实线（与模型来源页 .ch-model 一致）；
    关闭：透明底 + 虚线 + 灰字（与 .ch-model.off 一致），一眼能数出开着几个 */
 .ob-model.off {
   font-weight: 400;

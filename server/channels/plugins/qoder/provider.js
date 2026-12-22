@@ -814,7 +814,17 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
         let queueAttempts = 0
         let transportRetried = false
         for (;;) {
-          const credential = await resolveCredential(provider, candidate.uid)
+          let credential
+          try {
+            credential = await resolveCredential(provider, candidate.uid)
+          } catch (error) {
+            // 这个号这一轮用不了：续期被明确拒绝时 refreshCredential 已经停用它；
+            // 瞬时失败（5xx / 网络）只冷却，换下一个号继续 —— 以前直接抛出去，
+            // 一个号续期抖动就把整次请求打挂。
+            if (error?.code !== 'AUTH') noteCooldown(candidate.uid, cfg(provider).cooldownMs || 60000)
+            lastError = error
+            break
+          }
           if (!credential) throw httpError('账号凭据不存在', 401)
           const client = await clientFor(provider, candidate.uid, credential)
           // ⚠️ 每次尝试都重新签名：date/requestId 都参与签名，复用上一次的
@@ -877,14 +887,17 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
               || /"?code"?\s*:\s*"?105"?/.test(text)
               || /TOKEN_EXPIRE/i.test(text)
             if (tokenDead) {
-              // 令牌这条路径已死：续期一次；续不上就停用该号，别让每个请求都白撞。
+              // 令牌这条路径已死：续期一次；续不上就按结论处置，别让每个请求都白撞。
               // 无论续期成功与否都换下一个候选 —— 本次请求的签名已经带上了旧令牌。
               try {
                 await refreshCredential(provider, candidate.uid)
                 lastError = httpError(`${product.displayName} 鉴权已过期（已自动续期，重试即用）`, 401, { code: 'AUTH' })
               } catch (refreshError) {
-                disableAccount(provider, candidate.uid, '令牌已失效')
-                lastError = httpError(`${product.displayName}：${refreshError.message}`, 401, { code: 'AUTH' })
+                // 只有续期被**明确拒绝**才算令牌已死（refreshCredential 内部已停用并写了原因）；
+                // 5xx / 429 / 网络抖动是瞬时失败，停用会把好号永久钉死，得人工去面板启用。
+                const rejected = refreshError?.code === 'AUTH'
+                if (!rejected) noteCooldown(candidate.uid, cfg(product.id).cooldownMs || 60000)
+                lastError = httpError(`${product.displayName}：${refreshError.message}`, rejected ? 401 : 502, rejected ? { code: 'AUTH' } : {})
               }
               break
             }

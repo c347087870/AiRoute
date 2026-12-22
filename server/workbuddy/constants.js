@@ -177,6 +177,13 @@ const WAF_IP = {
   threshold: 2 // 窗内不同账号命中 WAF 403 达阈值即判 IP 级拦截
 }
 
+// 网关 401（AT 被边缘网关拒绝）fail-fast 门：口径同 WAF_IP——短窗内 ≥2 个**不同**账号
+// 接连被网关拒，多半是网关/边缘级拦截而非逐号失效，继续轮转只会把请求放大成 N 次 401。
+const GATEWAY_401 = {
+  windowMs: 60 * 1000,
+  threshold: 2
+}
+
 // ===== 上下文压缩 =====
 const CONTEXT_COMPRESS = {
   ratio: 0.8, // 触发压缩的占用比例：估算 token 超过模型上下文窗口 × 该比例即裁历史
@@ -270,6 +277,7 @@ module.exports = {
   TRANSPORT_DEFAULTS,
   DEVICE_TOKEN_FILE,
   WAF_IP,
+  GATEWAY_401,
   CONTEXT_COMPRESS,
   TRUNCATION_RETRY,
   MODELS_DEV_URL,

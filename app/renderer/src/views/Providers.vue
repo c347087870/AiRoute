@@ -1,14 +1,22 @@
 <template>
   <div class="providers">
-    <div class="page-toolbar">
-      <!-- 模型搜索：一页多个来源、每家几个到几十个模型，先在顶部筛一遍，
+    <!-- 模块切换：四块内容互不包含（渠道目录 / 已开启模型 / Auto 策略 / 来源配置），
+         堆在一页里要滚很久才找得到，用标签页各看各的 -->
+    <div class="pv-tabs">
+      <SegmentedTabs v-model="tab" :options="tabs" label="模型来源模块" />
+    </div>
+
+    <!-- 搜索只对「按名字找模型」的两个模块有意义（渠道目录、来源配置）；
+         另外两个模块只有一张卡，摆个搜不了的框只会让人以为坏了 -->
+    <div v-if="tab === 'catalog' || tab === 'sources'" class="page-toolbar">
+      <!-- 模型搜索：一个来源下面几个到几十个模型，先在顶部筛一遍，
            再也不用逐行扫。命中的模型自动展开，不命中的来源整块收起 -->
       <div class="model-search">
         <input
           v-model="modelKeyword"
           type="search"
           class="model-search-input"
-          :placeholder="`搜索模型（名称 / id / 来源），共 ${totalModelCount} 个`"
+          :placeholder="`搜索模型（名称 / id / 来源）`"
           aria-label="按名称、id 或来源搜索模型"
           @keydown.esc="modelKeyword = ''"
         />
@@ -21,13 +29,22 @@
         >×</button>
       </div>
       <div class="header-actions">
-        <AppButton variant="primary" @click="openAddModal()">+ 通用 Provider</AppButton>
+        <AppButton v-if="tab === 'sources'" variant="primary" @click="openAddModal()">+ 通用 Provider</AppButton>
       </div>
     </div>
 
-    <div v-if="!providerCount" class="card empty">
-      还没有配置任何 Provider，点击右上角「+ 通用 Provider」开始。
-      免费账号（含 WorkBuddy）由「渠道账号」页登录后自动出现在渠道源里。
+    <p v-if="tab === 'catalog'" class="pv-note">来自已登录的渠道账号（Trae / Qoder / 豆包 / WorkBuddy）：开关模型、批量开关、逐个测试与可用性巡检</p>
+
+    <!-- 渠道模型的三个模块共用一个组件：切标签页只换 section，组件不重建，
+         目录与测试结论都还在；去「来源配置」再回来才整个重读一遍 -->
+    <ChannelModelsSection v-if="tab !== 'sources'" :keyword="modelKeyword" :section="tab" />
+
+    <section v-if="tab === 'sources'">
+      <p class="pv-note">通用 Provider 与渠道源的模型配置：显示名、推理档位、上下文档位、切换当前模型与单测</p>
+
+      <div v-if="!providerCount" class="card empty">
+        还没有配置任何通用 Provider，点击右上角「+ 通用 Provider」开始。
+        免费账号（含 WorkBuddy）由「渠道账号」页登录后，模型会出现在「渠道目录」标签页里。
       <!-- 第一次启动就摸到这里的人多半是跳过了引导：给一条回到引导的路，
            比让他读两句说明再自己猜「渠道源」在哪要好 -->
       <div class="empty-actions">
@@ -63,6 +80,11 @@
               <AppButton variant="secondary" @click="editProvider(name, provider)">编辑</AppButton>
               <AppButton variant="primary" @click="setAsCurrent(name)">设为当前</AppButton>
               <AppButton variant="danger" @click="removeProvider(name)">删除</AppButton>
+              <!-- 渠道源的模型默认收起：「渠道目录」标签页已经完整列过一遍，
+                   这里只放配置项，两处并排会让人分不清该在哪改 -->
+              <AppButton v-if="provider.type === 'channel'" variant="ghost" @click="toggleExpand(name)">
+                {{ expanded.has(name) ? '收起模型配置' : '展开模型配置' }}
+              </AppButton>
             </div>
           </div>
 
@@ -70,11 +92,15 @@
             <template v-if="provider.type === 'channel'">
               <span class="meta-item">
                 <span class="meta-label">来源</span>
-                <span class="meta-value">账号渠道（Trae / Qoder 国内版 / Qoder 国际版 / WorkBuddy 国内版 / WorkBuddy 国际版）</span>
+                <span class="meta-value meta-prose">账号渠道（Trae / Qoder 国内版 / Qoder 国际版 / WorkBuddy 国内版 / WorkBuddy 国际版）</span>
               </span>
               <span class="meta-item">
                 <span class="meta-label">账号</span>
-                <span class="meta-value">在「渠道账号」页登录与管理</span>
+                <span class="meta-value meta-prose">在「渠道账号」页登录与管理</span>
+              </span>
+              <span class="meta-item">
+                <span class="meta-label">模型</span>
+                <span class="meta-value meta-prose">开关 / 测试 / 巡检在「渠道目录」标签页，这里只改配置</span>
               </span>
             </template>
             <template v-else>
@@ -94,7 +120,15 @@
           </div>
 
           <div class="row-models">
-            <template v-if="provider.models?.length">
+            <!-- 渠道源默认收起（见行操作的「展开模型配置」）；搜索时自动展开，搜到什么看什么 -->
+            <button
+              v-if="provider.type === 'channel' && !expanded.has(name) && !modelKeywordActive"
+              class="chip-more"
+              @click="toggleExpand(name)"
+            >
+              展开 {{ provider.models?.length || 0 }} 个模型的配置（显示名 / 档位 / 上下文 / 切换当前模型）
+            </button>
+            <template v-else-if="provider.models?.length">
               <!-- 渠道源按上游渠道分组（trae / qodercn / workbuddy…）：分组标签已经说明
                    是哪一家，chip 上就只留模型自己的名字，不再重复「trae ·」前缀 -->
               <template v-for="entry in modelEntries(name, provider)" :key="entry.key">
@@ -222,6 +256,8 @@
         </div>
       </div>
     </div>
+
+    </section>
 
     <div v-if="showAdd || editingName" class="modal-overlay">
       <div class="card modal">
@@ -392,7 +428,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onActivated } from 'vue'
+import { ref, computed, onMounted, onActivated, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useModel } from '../composables/useModel.js'
 import { useOnboarding } from '../composables/useOnboarding.js'
@@ -416,9 +452,34 @@ import {
 import { formatNumber } from '../utils/format.js'
 
 import AppButton from '../components/AppButton.vue'
+import SegmentedTabs from '../components/SegmentedTabs.vue'
+// 渠道模型目录（开关 / 批量 / 测试 / 巡检 / Auto 策略）整体挂在这一页
+import ChannelModelsSection from '../components/ChannelModelsSection.vue'
 const route = useRoute()
 const router = useRouter()
 const { startOnboarding } = useOnboarding()
+
+// 模块标签页：四块内容互不包含，堆在一页里要滚很久才找得到。
+// 「来源配置」排第一：它是这一页的入口 —— 先有来源（通用 Provider 或渠道源），才有模型可管
+const tabs = [
+  { value: 'sources', label: '来源配置' },
+  { value: 'catalog', label: '渠道目录' },
+  { value: 'enabled', label: '已开启模型' },
+  { value: 'strategy', label: 'Auto 策略' }
+]
+const DEFAULT_TAB = 'sources'
+const validTabs = new Set(tabs.map(item => item.value))
+const tab = ref(validTabs.has(String(route.query.tab || '')) ? String(route.query.tab) : DEFAULT_TAB)
+
+// 标签页写进地址：刷新 / 收藏 / 前进后退都停在同一块（与「日志与用量」同一套做法）
+watch(tab, value => {
+  if (String(route.query.tab || '') === value) return
+  router.replace({ path: route.path, query: { ...route.query, tab: value } })
+})
+watch(() => route.query.tab, value => {
+  const next = validTabs.has(String(value || '')) ? String(value) : DEFAULT_TAB
+  if (next !== tab.value) tab.value = next
+})
 
 // 模型 chip 超过该数量时折叠，点击 +N 展开
 const MODEL_COLLAPSE_LIMIT = 3
@@ -1421,12 +1482,26 @@ onActivated(() => {
 // 参数用完就 replace 掉：刷新页面不该又弹出一个空表单
 function openForOnboarding() {
   if (route.query.onboarding !== 'add') return
-  router.replace({ path: route.path, query: {} })
+  // 引导的「添加模型来源」落在「来源配置」标签页：新增弹窗哪个标签页都能开，
+  // 但关掉之后停在这一页才接得上「刚加完源」
+  router.replace({ path: route.path, query: { tab: 'sources' } })
   openAddModal()
 }
 </script>
 
 <style scoped>
+
+/* 模块标签页：四个模块各占一页，标签条与下面的工具条 / 内容留一点间距 */
+.pv-tabs {
+  margin-bottom: 12px;
+}
+
+/* 每个模块顶上的一句话说明：只说这一块管什么，不重复标签页上的名字 */
+.pv-note {
+  margin: 0 0 10px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
 
 /* 模型搜索：占位用的是 input[type=search]，浏览器自带清除按钮，
    再叠一个自己的 × 会在角上叠两枚 —— 这里关掉原生那枚 */
@@ -1647,6 +1722,14 @@ function openForOnboarding() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 渠道行的三段说明是整句（不是 URL / Key）：截断成省略号会把「这里只改配置」
+   这半句吃掉，所以允许换行、不限宽 */
+.meta-value.meta-prose {
+  max-width: none;
+  white-space: normal;
+  font-family: inherit;
 }
 
 /* 模型 chip */
@@ -2003,6 +2086,22 @@ function openForOnboarding() {
   .meta-value {
     max-width: 220px;
   }
+}
+
+/* 窄窗口下模型行的五列放不下：上下文数字 + 状态 + 两个按钮会把模型名挤成一字一行。
+   改成两行 —— 名字独占第一行，其余四格在第二行 */
+@media (max-width: 820px) {
+  .model-chip {
+    grid-template-columns: minmax(0, 1fr) auto 72px 72px;
+    grid-template-areas: 'name name name name' 'meta state test use';
+    row-gap: 6px;
+  }
+
+  .chip-name { grid-area: name; }
+  .chip-meta { grid-area: meta; }
+  .chip-state { grid-area: state; }
+  .chip-test { grid-area: test; }
+  .chip-use { grid-area: use; }
 }
 
 

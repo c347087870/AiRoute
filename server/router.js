@@ -3185,6 +3185,9 @@ function initChannels() {
 
 initChannels().then(() => {
   // 启动后自动跑一轮模型可用性巡检（不阻塞启动）。之后只在用户手动刷新时再跑
+  // AIROUTE_DISABLE_STARTUP_SWEEP=1 给「拿生产数据副本起测试实例」用：副本里的账号
+  // 不该被一轮真实调用打上游（会吃签到额度、可能轮换令牌），巡检留给用户手动点。
+  if (process.env.AIROUTE_DISABLE_STARTUP_SWEEP === '1') return
   const timer = setTimeout(() => {
     runChannelModelSweep().catch(err => console.error('[aiRoute] 渠道模型巡检失败:', err.message))
   }, 1500)

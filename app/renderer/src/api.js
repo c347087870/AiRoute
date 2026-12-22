@@ -1,5 +1,17 @@
 import axios from 'axios'
 
+// 浏览器里临时连另一个端口的实例：地址带 ?port=3100 即可（会记住，之后不用再带）。
+// 打包后的桌面端地址没有查询串，这段等于不存在。
+const urlPort = (() => {
+  try {
+    const port = Number(new URLSearchParams(window.location.search).get('port'))
+    return Number.isInteger(port) && port > 0 && port < 65536 ? String(port) : ''
+  } catch {
+    return ''
+  }
+})()
+if (urlPort) localStorage.setItem('airoute-server-port', urlPort)
+
 const storedPort = localStorage.getItem('airoute-server-port') || '3000'
 
 const api = axios.create({

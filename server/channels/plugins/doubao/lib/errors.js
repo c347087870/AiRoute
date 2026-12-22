@@ -164,6 +164,8 @@ function errorResponse(error) {
       message: error?.message || '插件内部错误',
       type: code,
       code,
+      // 额度墙的恢复时刻要跟着错误一起走：拿到 429 的一方才知道该歇到什么时候
+      ...(Number.isFinite(error?.resetsAt) ? { resetsAt: error.resetsAt } : {}),
     },
   };
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };

@@ -6,6 +6,7 @@ const ERR_KIND = {
   HARD_CREDIT: 'hard_credit', // 余额不足（402 / 关键词 / 429+14018）
   SOFT_RATE: 'soft_rate', // 软限流（429 / 限流文案）
   SESSION_DEAD: 'session_dead', // 401 + 12153 session 失效
+  GATEWAY_UNAUTHORIZED: 'gateway_unauthorized', // 401 + 无业务信封（边缘网关拒绝 AT）
   NOT_FOUND: 'not_found', // 404
   SERVER: 'server', // 5xx
   CONTENT_BLOCKED: 'content_blocked', // 内容策略拦截
@@ -219,13 +220,54 @@ function isWafBlocked(status, body) {
 }
 
 // 是否边缘网关（APISIX/openresty）返回的 HTML 401。
-// 参考 smart-open/TraeWorkAssistant 018e99b：这类 401 是请求形态被上游风控拒绝，
-// 不是账号凭证失效；若判成 session_dead 会把健康账号永久禁用。
+// 这类 401 只有 HTTP 状态与网关页，body 里没有业务信封（code/msg），
+// 因此单看 body 分不出「会话被吊销」还是「网关瞬时拦截」——真正的判据在
+// WWW-Authenticate 头里（见 isSessionRevoked），故策略层要拿头再判一次。
 function isEdgeHtml401(status, body) {
   if (status !== 401) return false
   const s = String(body || '').toLowerCase()
   return s.includes('openresty') || s.includes('apisix') ||
     s.includes('<html') || s.includes('authorization required')
+}
+
+// 取响应头里的 WWW-Authenticate（大小写不敏感；axios / node fetch 都是小写键，
+// 这里仍做一次全键扫描以兼容手工构造的头对象）。取不到返回空串。
+function parseWwwAuthenticate(headers) {
+  if (!headers) return ''
+  const direct = headers['www-authenticate'] ?? headers['WWW-Authenticate']
+  if (typeof direct === 'string') return direct
+  if (Array.isArray(direct)) return direct.join(', ')
+  if (typeof headers.get === 'function') {
+    const v = headers.get('www-authenticate')
+    if (typeof v === 'string') return v
+  }
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === 'www-authenticate') return String(headers[k] ?? '')
+  }
+  return ''
+}
+
+// 上游是否**明确**声明会话已被吊销、必须重新登录。
+// 实测原文（APISIX/3.9.1，2026-12-21）：
+//   Bearer realm="copilot", error="invalid_token",
+//   error_description="Session has been revoked, please login again"
+// 这类账号 refresh 也必然失败（invalid_grant），继续留在池里只会每轮白打一次 401，
+// 故策略层直接判死、提示重新登录；不带该声明的裸 401 才走 refresh 求证。
+function isSessionRevoked(wwwAuth) {
+  const s = String(wwwAuth || '').toLowerCase()
+  if (!s.includes('invalid_token')) return false
+  return s.includes('revoked') || s.includes('login again')
+}
+
+// 响应体里的**权威吊销标记**（refresh / 业务信封侧）。
+// 口径同 workbuddy2api-hub 的 _refresh_revocation_diagnostic（其 #199 结论）：
+// 只有上游显式声明才算证据——单看 invalid_grant / 12153 / 请求 ID 都不能证明授权被吊销，
+// 据此禁用会把健康号踢出池子、要求人工重登。
+function isRevokedBody(body) {
+  const s = String(body || '')
+  if (!s) return false
+  if (/"externalRevocation"\s*:\s*true/i.test(s)) return true
+  return /\brefresh[ _]token[ _]revoked\b/i.test(s)
 }
 
 // 是否模型级 429 限流：
@@ -282,9 +324,13 @@ function classify(status, body) {
   if (status === 402) return ERR_KIND.HARD_CREDIT
   // 2. session 失效（须先于 429：401+12153 混排 rate limit 文案仍属 session 失效）
   if (SESSION_DEAD_MARKERS.some(m => raw.includes(m))) return ERR_KIND.SESSION_DEAD
-  // 2.1 边缘网关 HTML 401：请求形态被风控拒绝，非凭证失效 → 软限流（换号重试），
-  //     绝不能判 session_dead 把健康账号打成终态（TWA 018e99b 真机复现）
-  if (isEdgeHtml401(status, raw)) return ERR_KIND.SOFT_RATE
+  // 2.1 边缘网关 401（APISIX/openresty，无业务信封）：AT 被网关拒绝。
+  //     归独立 kind，由策略层先用 refresh 求证再决定「会话已作废（需重登）」还是
+  //     「网关瞬时拦截（不罚号）」。**不能**按限流冷却：那会把整池冻成
+  //     no healthy account，且把「需重新登录」伪装成「429 rate limit」。
+  //     实测（2026-12-21）：3 个国内号会话被吊销后按 soft_rate 冷却，
+  //     1870 次请求里 1860 次回退，日志与面板都看不出真实原因。
+  if (isEdgeHtml401(status, raw)) return ERR_KIND.GATEWAY_UNAUTHORIZED
   // 3. 通道校验失败 / 账号被限制（11-128 与 11140 的 msg 同为 "request illegal"，
   //    必须按业务码分流，且都须先于 429 与 4xx 兜底）：
   //      - 11-128 = 通道校验失败（上游认为请求不是官方客户端发出）→ 账号健康，不罚号
@@ -390,6 +436,7 @@ const GATEWAY_HINTS = {
   [ERR_KIND.SOFT_RATE]: 'rate limited by upstream; retry after reset',
   [ERR_KIND.ACCOUNT_FAULT]: 'account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account',
   [ERR_KIND.SESSION_DEAD]: 'account session expired at upstream; the account is disabled until re-login',
+  [ERR_KIND.GATEWAY_UNAUTHORIZED]: 'upstream gateway rejected the access token (401); if it says the session was revoked the account must be re-logged in',
   [ERR_KIND.HARD_CREDIT]: 'account credits exhausted at upstream; waiting for daily check-in to restore',
   [ERR_KIND.MODEL_BLOCKED]: 'upstream has no such model on this backend; switch model or retry on another account',
   [ERR_KIND.CHANNEL_REFUSED]: 'upstream rejected this channel request (it did not look like an official client); the account itself is healthy and the gateway keeps rotating',
@@ -477,6 +524,10 @@ module.exports = {
   isAlreadyCheckin,
   parseRetryAfter,
   parseRateReset,
+  parseWwwAuthenticate,
+  isSessionRevoked,
+  isRevokedBody,
+  isEdgeHtml401,
   truncateMsg,
   NO_HEALTHY_HINT,
   NO_HEALTHY_CODE,

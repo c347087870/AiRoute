@@ -5,7 +5,12 @@
       <!-- 页面标题由布局统一接管并常驻顶部：切页只换文字，不参与内容滚动 -->
       <header class="top-bar">
         <BackButton v-if="route.meta.back" />
-        <h1 class="top-title">{{ route.meta.title }}</h1>
+        <div class="top-titles">
+          <h1 class="top-title">{{ route.meta.title }}</h1>
+          <!-- 一句话说明这页管什么（路由 meta.desc）：光看「模型来源」这种名字
+               猜不出里面是开关、测试还是配置，写一行省得用户点进来找 -->
+          <p v-if="route.meta.desc" class="top-desc">{{ route.meta.desc }}</p>
+        </div>
         <!-- 「实时」角标由页面登记（usePageActions），布局只负责摆在标题右侧 -->
         <div v-if="actions.live" class="top-actions">
           <span
@@ -344,6 +349,25 @@ body {
   color: var(--text-1);
 }
 
+/* 标题 + 一句话说明：说明放在标题下面而不是右边 —— 右边留给「实时」角标，
+   标题区自己占一行，窄窗口下也不会把说明挤成省略号 */
+.top-titles {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.top-desc {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* 标题栏右侧动作：刷新 / 实时。margin-left:auto 把它顶到最右，
    页面里不再各自放一份，切页时随登记状态出现或消失 */
 .top-actions {
@@ -446,6 +470,9 @@ button {
   /* 表单控件与下拉菜单统一走小号（28px），与按钮同高：填写和操作一样紧凑 */
   --field-h: 28px;
   --field-fs: 12px;
+
+  /* 侧边栏宽度：侧栏本身与「贴着内容区」的浮层（如提示条）共用，改一处就够 */
+  --sidebar-w: 244px;
 }
 
 .btn-primary,
@@ -612,13 +639,16 @@ button:disabled:hover {
   flex-wrap: wrap;
 }
 
-/* 设置类表单：一行一个配置项（标签 + 控件 + 说明）。路由规则、系统设置共用 */
+/* 设置类表单：一行一个配置项（标签 + 控件 + 说明）。路由规则、系统设置共用。
+   窄窗口下允许换行：标签固定 200px，控件组放不下就整体落到下一行，
+   而不是把整行顶出卡片、让页面出现横向滚动条 */
 .config-row {
   display: flex;
   align-items: center;
   gap: 16px;
   padding: 10px 0;
   border-bottom: 1px solid var(--border-2);
+  flex-wrap: wrap;
 }
 
 .config-row:last-of-type {
@@ -633,10 +663,15 @@ button:disabled:hover {
   color: var(--text-1);
 }
 
+/* 控件组内部也允许换行：下拉框 + 按钮放不下时按钮落到第二行。
+   min-width: 0 让下拉框能跟着收缩（长选项不再撑破容器） */
 .config-control {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .config-hint {
@@ -1021,6 +1056,8 @@ select {
   padding: 0 30px 0 11px;
   appearance: none;
   -webkit-appearance: none;
+  /* 宽度按最长选项撑开，窄窗口下会顶破所在的卡片；封顶在容器宽度内 */
+  max-width: 100%;
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 10px center;

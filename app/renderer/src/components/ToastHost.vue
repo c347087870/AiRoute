@@ -97,14 +97,17 @@ function iconOf(type) {
 </script>
 
 <style scoped>
+/* 贴在内容区底部居中：原先在顶部正中，长错误信息会盖住页头下面的标签页 / 工具条，
+   而提示条是「可点关闭、悬停暂停」的，挡住的这几秒里点不到下面的按钮 */
 .toast-host {
   position: fixed;
-  top: 20px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: 24px;
+  left: var(--sidebar-w);
+  right: 0;
   z-index: 9999;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   pointer-events: none;
 }
@@ -215,6 +218,7 @@ function iconOf(type) {
 .toast-enter-from,
 .toast-leave-to {
   opacity: 0;
-  transform: translateY(-10px);
+  /* 从下方滑入：提示条现在贴底 */
+  transform: translateY(10px);
 }
 </style>

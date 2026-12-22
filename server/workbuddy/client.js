@@ -10,6 +10,7 @@ const authMod = require('./auth')
 const headersMod = require('./headers')
 const errMod = require('./errors')
 const catalog = require('./catalog')
+const entryFailover = require('./entry-failover')
 
 // ===== 基础 HTTP =====
 
@@ -236,7 +237,15 @@ async function refreshTokenOnce(auth, opts = {}) {
 
   if (res.status >= 400) {
     const kind = errMod.classify(res.status, res.text)
-    return { ok: false, error: `refresh_failed: http ${res.status} ${errMod.truncateMsg(res.text)}`, kind, status: res.status }
+    return {
+      ok: false,
+      error: `refresh_failed: http ${res.status} ${errMod.truncateMsg(res.text)}`,
+      kind,
+      status: res.status,
+      wwwAuthenticate: errMod.parseWwwAuthenticate(res.headers),
+      // 上游显式声明授权被吊销（externalRevocation / refresh token revoked）才算权威证据
+      revoked: errMod.isRevokedBody(res.text)
+    }
   }
 
   let env
@@ -267,10 +276,9 @@ async function refreshTokenOnce(auth, opts = {}) {
 
 // ===== 聊天转发 =====
 
-// 发起聊天请求（流式）：成功返回 { status, stream, headers }；失败抛错（带 kind）
-async function chatStream(auth, body, opts = {}) {
-  const chatBase = headersMod.chatBaseOf(auth, opts)
-  const url = `${chatBase}${C.CHAT_COMPLETIONS_PATH}`
+// 向某个入口发一次聊天请求：成功返回 { status, stream, headers }；失败抛错（带 kind）
+async function postChat(base, headers, body) {
+  const url = `${base}${C.CHAT_COMPLETIONS_PATH}`
   let res
   // 首字节（响应头）前上限：
   // 只计响应头到达前，头到达后 SSE 长流不受影响（流中空闲由 idle 监控负责）
@@ -280,7 +288,7 @@ async function chatStream(auth, body, opts = {}) {
     res = await axios({
       method: 'POST',
       url,
-      headers: headersMod.chatHeaders(auth, opts.meta || {}, opts),
+      headers,
       data: body,
       responseType: 'stream',
       timeout: 0, // chat 无总时长上限
@@ -302,6 +310,9 @@ async function chatStream(auth, body, opts = {}) {
     e.kind = timedOut ? errMod.ERR_KIND.TIMEOUT : errMod.ERR_KIND.CLIENT
     e.code = timedOut ? 'upstream_timeout' : undefined
     e.transport = !timedOut
+    // 原始 errno 留给入口熔断判据：只有 DNS / 连接被重置 / 被拒 / 超时才算「入口坏了」，
+    // TLS 证书、EOF 这类本机或代理问题不该把好入口记进熔断
+    e.transportCode = timedOut ? undefined : (err.code || err.cause?.code || '')
     throw e
   } finally {
     clearTimeout(headerTimer)
@@ -318,10 +329,67 @@ async function chatStream(auth, body, opts = {}) {
     e.retryAfterMs = errMod.parseRetryAfter(res.headers)
     e.rateResetMs = errMod.parseRateReset(text)
     e.isModelRateLimit = errMod.isModelRateLimit(text)
+    // WWW-Authenticate：边缘网关 401 的唯一权威判据（invalid_token + Session has been
+    // revoked = 会话被吊销，必须重登；裸 401 才是网关瞬时拦截）。策略层据此分流。
+    e.wwwAuthenticate = errMod.parseWwwAuthenticate(res.headers)
     throw e
   }
 
   return { status: res.status, stream: res.data, headers: res.headers }
+}
+
+// 发起聊天请求（流式）：成功返回 { status, stream, headers }；失败抛错（带 kind）
+//
+// 入口故障切换（国内 SaaS 前门 → 备用入口，判据见 entry-failover.js）：
+// 前门出基础设施类错误（建连失败 / 408 / 502 / 503 / 504）时同一请求换一次入口重发。
+// 以前没有这一层：前门抖动时每个账号都白撞同一个坏入口，换号完全救不回来。
+async function chatStream(auth, body, opts = {}) {
+  const chatBase = headersMod.chatBaseOf(auth, opts)
+  const headers = headersMod.chatHeaders(auth, opts.meta || {}, opts)
+  const plan = entryFailover.planEntries(chatBase)
+  const first = plan.enabled ? plan.first : chatBase
+  const firstOrigin = entryFailover.originOf(first)
+
+  try {
+    const res = await postChat(first, headers, body)
+    entryFailover.noteEntrySuccess(firstOrigin)
+    return res
+  } catch (error) {
+    if (!plan.enabled) throw error
+    if (entryFailover.isBreakerFailure({ status: error.status, transport: error.transport, code: error.transportCode })) {
+      entryFailover.noteEntryFailure(firstOrigin)
+    }
+    if (!entryFailover.shouldSwitch({
+      status: error.status,
+      transport: error.transport,
+      body: error.body,
+      canSwitch: plan.canSwitch,
+    })) {
+      throw error
+    }
+
+    // 换入口重发一次：同一请求体、同一批头，只换域名
+    const backupOrigin = entryFailover.originOf(plan.backup)
+    try {
+      const res = await postChat(plan.backup, headers, body)
+      entryFailover.noteEntrySuccess(backupOrigin)
+      res.entrySwitched = { from: first, to: plan.backup }
+      return res
+    } catch (backupError) {
+      const backupInfra = entryFailover.isInfraFailure({ status: backupError.status, transport: backupError.transport })
+      if (entryFailover.isBreakerFailure({ status: backupError.status, transport: backupError.transport, code: backupError.transportCode })) {
+        entryFailover.noteEntryFailure(backupOrigin)
+      }
+      // 备用入口给出的是上游真实结论（鉴权 / 额度 / 参数）时以它为准；
+      // 否则仍抛前门的原始错误 —— 账号侧的分类不能被一次基础设施抖动改写。
+      if (!backupInfra) {
+        backupError.entrySwitched = { from: first, to: plan.backup }
+        throw backupError
+      }
+      error.entrySwitched = { from: first, to: plan.backup }
+      throw error
+    }
+  }
 }
 
 // 读取流到字符串（带字节上限）
@@ -409,7 +477,12 @@ async function dailyCheckin(auth, opts = {}) {
     if (errMod.isAlreadyCheckin(res.status, res.text)) {
       return { ok: true, message: '今日已签到', already: true }
     }
-    return { ok: false, message: `http ${res.status}: ${errMod.truncateMsg(res.text)}`, kind: errMod.classify(res.status, res.text) }
+    return {
+      ok: false,
+      message: `http ${res.status}: ${errMod.truncateMsg(res.text)}`,
+      kind: errMod.classify(res.status, res.text),
+      wwwAuthenticate: errMod.parseWwwAuthenticate(res.headers)
+    }
   }
   let env = null
   try {
@@ -452,7 +525,12 @@ async function userResource(auth, opts = {}) {
     return { ok: false, message: `请求失败: ${err.message}` }
   }
   if (res.status >= 400) {
-    return { ok: false, message: `http ${res.status}: ${errMod.truncateMsg(res.text)}` }
+    return {
+      ok: false,
+      message: `http ${res.status}: ${errMod.truncateMsg(res.text)}`,
+      kind: errMod.classify(res.status, res.text),
+      wwwAuthenticate: errMod.parseWwwAuthenticate(res.headers)
+    }
   }
   let env
   try {
@@ -478,7 +556,12 @@ async function resourcePackages(auth, opts = {}) {
     return { ok: false, message: `请求失败: ${err.message}` }
   }
   if (res.status >= 400) {
-    return { ok: false, message: `http ${res.status}: ${errMod.truncateMsg(res.text)}` }
+    return {
+      ok: false,
+      message: `http ${res.status}: ${errMod.truncateMsg(res.text)}`,
+      kind: errMod.classify(res.status, res.text),
+      wwwAuthenticate: errMod.parseWwwAuthenticate(res.headers)
+    }
   }
   let env
   try {
@@ -634,6 +717,7 @@ async function growthCall(auth, method, pathName, data, opts = {}) {
     e.kind = kind
     e.status = res.status
     e.body = res.text
+    e.wwwAuthenticate = errMod.parseWwwAuthenticate(res.headers)
     throw e
   }
   let env = null
@@ -681,6 +765,7 @@ async function growthMPCall(auth, method, pathName, data, opts = {}) {
     e.kind = kind
     e.status = res.status
     e.body = res.text
+    e.wwwAuthenticate = errMod.parseWwwAuthenticate(res.headers)
     throw e
   }
   let env = null
