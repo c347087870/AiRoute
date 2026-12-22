@@ -142,7 +142,9 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
   function saveBinding(binding) {
     accounts.setCredential(dataDir, PROVIDER, binding.uid, binding)
     sessions.set(binding.uid, new DesktopSession(binding))
-    updateAccount(binding.uid, { name: binding.name || binding.uid })
+    // 重新登录 = 凭据换新：之前因登录态失效被停用的号要跟着恢复，
+    // 否则用户重新导入 Cookie 之后账号仍然是停用状态，面板上也看不出为什么。
+    updateAccount(binding.uid, { name: binding.name || binding.uid, enabled: true, disabledReason: '' })
   }
 
   function sessionFor(uid) {
@@ -153,6 +155,52 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
     session = new DesktopSession(binding)
     sessions.set(uid, session)
     return session
+  }
+
+  // 额度耗尽 / 限流的账号级冷却：uid → until（毫秒）。命中就跳过，不再打上游 ——
+  // 不记的话耗尽额度或被限流的号会排在最前面，每个请求都白打一次。
+  const blockedUntil = new Map()
+  // 选号用的两个内存账本：单号在途数、最近派发时刻（进程重启清零）
+  const inflight = new Map()
+  const lastUsedAt = new Map()
+
+  function blockedLeft(uid) {
+    const until = blockedUntil.get(uid) || 0
+    if (until <= Date.now()) {
+      blockedUntil.delete(uid)
+      return 0
+    }
+    return until - Date.now()
+  }
+
+  // 上游明确说登录态死了：这种结论才允许停用账号（重新导入 Cookie 会重新启用）。
+  function isSignInFailure(error) {
+    if (!error) return false
+    if (error.signIn) return true
+    return /^(sign_in|session_expired|account_changed)/.test(String(error.code || ''))
+  }
+
+  // chat() 把上游错误映射好之后包成 Response 返回（见 lib/chat.js 的 catch）。
+  // 直接压成 502 会丢掉「要重新登录 / 限流 / 风控 / 额度墙」这些结论，
+  // 路由层只能当上游故障处理，面板上也看不出是哪个号要重新登录。
+  async function providerErrorFrom(response) {
+    const text = await response.text().catch(() => '')
+    let payload
+    try { payload = JSON.parse(text) } catch { payload = undefined }
+    const detail = payload?.error && typeof payload.error === 'object' ? payload.error : {}
+    const status = Number(response.status) || 502
+    const code = String(detail.code || detail.type || 'upstream_error')
+    const error = new ProviderError(
+      String(detail.message || text || `豆包网关返回 HTTP ${status}`).slice(0, 500),
+      status,
+      code,
+    )
+    // 登录类结论在 Response 里只剩一个头（见 lib/errors.js），正文再按 code 兜一次
+    if (response.headers.get('x-magpie-sign-in') || /^(sign_in|session_expired|account_changed)/.test(code)) {
+      error.signIn = 'expired'
+    }
+    if (Number.isFinite(detail.resetsAt)) error.resetsAt = detail.resetsAt
+    return error
   }
 
   // 模型目录：在线目录要按账号读，listModels() 没有账号参数，所以先试第一个有凭据的账号，
@@ -239,18 +287,43 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
   async function complete(request, onChunk, signal) {
     const model = String(request.model || '').replace(/^doubao\//, '').replace(/^doubao-/, '')
     const body = { ...(request.openAi || {}), model, stream: true }
-    const candidates = listAccounts().filter(row => row.enabled !== false && row.hasCredential)
+    const usable = listAccounts().filter(row => row.enabled !== false && row.hasCredential)
+    const candidates = usable.filter(row => blockedLeft(row.uid) === 0)
     if (!candidates.length) {
+      // 全在冷却：说清是「等一会儿」而不是「没登录」，否则用户会去重新登录
+      const cooling = usable.map(row => blockedLeft(row.uid)).filter(left => left > 0)
+      if (cooling.length) {
+        throw new ProviderError(
+          `豆包工作的账号都在冷却中，约 ${Math.ceil(Math.min(...cooling) / 60000)} 分钟后恢复`,
+          429, 'rate_limited',
+        )
+      }
       throw new ProviderError('豆包工作还没有登录账号，请先在渠道面板添加账号。', 401, 'sign_in_required')
     }
 
     let lastError
-    for (const row of candidates) {
+    // 选号顺序：最闲优先（在途数少的先上），同档里取闲置最久的前 5 个随机打散 ——
+    // 固定清单顺序会让并发请求全压到第一个号上（口径同 doubao2api 的 Pick）。
+    const ordered = [...candidates].sort((a, b) => {
+      const load = (inflight.get(a.uid) || 0) - (inflight.get(b.uid) || 0)
+      if (load !== 0) return load
+      return (lastUsedAt.get(a.uid) || 0) - (lastUsedAt.get(b.uid) || 0)
+    })
+    const head = ordered.slice(0, 5)
+    for (let i = head.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[head[i], head[j]] = [head[j], head[i]]
+    }
+    const sequence = [...head, ...ordered.slice(5)]
+
+    for (const row of sequence) {
       let emitted = false
       const forward = chunk => {
         if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') emitted = true
         onChunk(chunk)
       }
+      inflight.set(row.uid, (inflight.get(row.uid) || 0) + 1)
+      lastUsedAt.set(row.uid, Date.now())
       try {
         const session = sessionFor(row.uid)
         const req = new Request(CHAT_URL, {
@@ -260,13 +333,30 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
           signal,
         })
         const response = await chat(session, req)
-        if (!response.ok) throw new ProviderError(`豆包网关返回 HTTP ${response.status}`, 502, 'upstream_error')
+        if (!response.ok) throw await providerErrorFrom(response)
         const usage = await consumeSse(response, forward, signal)
         return { servedUid: row.uid, usage }
       } catch (error) {
         if (signal?.aborted || emitted) throw error
+        if (isSignInFailure(error)) {
+          // 登录态被上游判死：停用并写明原因。不停用的话这个号会一直留在候选里，
+          // 每个请求都要白跑一次 initialize()（两次上游调用）才失败。
+          sessions.delete(row.uid)
+          updateAccount(row.uid, { enabled: false, disabledReason: '登录态已失效，需要重新登录（浏览器登录或粘贴 Cookie）' })
+          logger.warn?.(`[doubao] 账号 ${row.uid} 登录态已失效，已停用`)
+        } else if (error?.code === 'quota_exhausted' || error?.code === 'rate_limited') {
+          // 额度墙按上游给的恢复时刻歇，限流默认 5 分钟：风控期间每多打一次，
+          // 解除时间都可能往后推（见 lib/errors.js 的 Issue #22 注释）。
+          const until = error.code === 'quota_exhausted' && Number.isFinite(error.resetsAt)
+            ? error.resetsAt * 1000
+            : Date.now() + 5 * 60 * 1000
+          // 只延不缩：一次 5 分钟的限流不该把已经生效的额度冷却提前放出来
+          blockedUntil.set(row.uid, Math.max(blockedUntil.get(row.uid) || 0, until, Date.now() + 60 * 1000))
+        }
         lastError = error
         logger.warn?.(`[doubao] 账号 ${row.uid} 补全失败，尝试下一个：${error.message}`)
+      } finally {
+        inflight.set(row.uid, Math.max(0, (inflight.get(row.uid) || 1) - 1))
       }
     }
     throw lastError || new ProviderError('豆包补全失败', 502, 'upstream_error')
@@ -437,6 +527,9 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
     }
     loginSessions.clear()
     sessions.clear()
+    // 在途 / 最近派发账本只在内存里，进程收尾时一并清掉，避免残留的 0 值把选号带偏
+    inflight.clear()
+    lastUsedAt.clear()
   }
 
   return {

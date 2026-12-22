@@ -28,9 +28,9 @@ const CREDENTIAL_PREFIX = 'TRAE'
 const MAX_ROTATE = 4
 // 同号重试的等待上限：重试表里 503 最长 40s，别让调用方等到天荒地老
 const MAX_SAME_KEY_RETRY = 3
-// 限流重置时间的本地兜底（1 小时），对齐 channel-pack 的 TRAE_RATE_LIMIT_FALLBACK_MS。
-// 额度耗尽后的冷却终点仍由 protocol.nextQuotaReset 给出（次日 04:00）。
-const RATE_LIMIT_FALLBACK_MS = 60 * 60 * 1000
+// 同一账号两次派发的最小间隔：100ms 内刚被派发过的号先让位（与 WorkBuddy 池同口径），
+// 避免默认 order 策略下并发请求全压到第一个号上。
+const MIN_PICK_GAP_MS = 100
 // 4011 是上游按设备号判的假限流：换一个随机 16 位设备号重试（实测约 1/3 能过）。
 // 单个请求最多换 20 次，连续失败概率约万分之三，全失败才走原来的模型级限流路径。
 const MAX_DEVICE_SWITCHES = 20
@@ -98,8 +98,15 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
   // 账号×模型软限流：`uid\0model` → until。4011 / 429 只说明这个账号在这个模型上被限流，
   // 同一账号换别的模型仍可用；按账号冷却会把整个渠道一起打死
   const modelRateLimits = new Map()
-  // 熔断：uid → { failures, level, openUntil }。连续失败才熔断，成功一次清零
+  // 限流连续命中计数：`uid\0model` → { hits, lastAt }。用来把冷却从 60s 逐级抬到 1h，
+  // 避免「偶发一次 429」和「这个号真的被限死了」用同一个窗口
+  const rateLimitStreaks = new Map()
+  // 熔断：uid → { failures, level, openUntil, probeUntil }。连续失败才熔断，成功一次清零
   const breakers = new Map()
+  // 最近一次派发时刻：uid → ms。防惊群用（默认 order 策略永远打第一个号）
+  const lastPickedAt = new Map()
+  // 续期失败退避：uid → { fails, until }
+  const refreshBackoff = new Map()
   // 单号在途数：uid → 数量（配合设置里的 maxConcurrency 做闸门）
   const inflight = new Map()
   // 模型级冷却：model → { level, until }。同一模型连续抖动时，换号也没用，
@@ -143,7 +150,11 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
   }
 
   function noteCooldown(uid, kind, ms) {
-    cooldowns.set(uid, { kind, until: Date.now() + Math.max(1000, ms) })
+    const until = Date.now() + Math.max(1000, ms)
+    const existing = cooldowns.get(uid)
+    // 只延不缩：一次短冷却不该把已经生效的额度冷却（到次日 04:00）提前放出来
+    if (existing && existing.until > until) return
+    cooldowns.set(uid, { kind, until })
   }
 
   function modelRateLimitOf(uid, model, now = Date.now()) {
@@ -158,45 +169,81 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
   }
 
   function noteModelRateLimit(uid, model, ms) {
-    modelRateLimits.set(`${uid}\0${model}`, { until: Date.now() + Math.max(1000, ms) })
+    const key = `${uid}\0${model}`
+    const until = Date.now() + Math.max(1000, ms)
+    const existing = modelRateLimits.get(key)
+    // 只延不缩：一次探测失败不该把已经生效的限流窗口提前放出来
+    if (existing && existing.until > until) return
+    modelRateLimits.set(key, { until })
   }
+
+  // 限流冷却分级（档位表与判据在 protocol.rateLimitWindowMs）：
+  // 这里只管「连续命中」计数 —— 10 分钟内再命中算连续，成功一次即清零。
+  const RATE_LIMIT_STREAK_GAP_MS = 10 * 60 * 1000
+
+  function rateLimitWindowMs(uid, model, retryAfterMs = 0, now = Date.now()) {
+    const key = `${uid}\0${model}`
+    const previous = rateLimitStreaks.get(key)
+    const hits = previous && now - previous.lastAt < RATE_LIMIT_STREAK_GAP_MS ? previous.hits + 1 : 1
+    rateLimitStreaks.set(key, { hits, lastAt: now })
+    return protocol.rateLimitWindowMs(hits, retryAfterMs)
+  }
+
+  function clearRateLimitStreak(uid, model) {
+    rateLimitStreaks.delete(`${uid}\0${model}`)
+  }
+
+  // 熔断到期后进入半开：只放一个探测请求过去，其余并发请求仍按熔断处理 ——
+  // 到期瞬间全体并发一起冲死号，只会再把窗口顶到下一档。探测成功即清零，
+  // 失败按下一档重开（见 noteFailure）。探测若因客户端断开没回来，60s 后允许再放一个。
+  const BREAKER_PROBE_MS = 60 * 1000
 
   function breakerOf(uid, now = Date.now()) {
     const entry = breakers.get(uid)
     if (!entry || !entry.openUntil) return undefined
-    if (entry.openUntil <= now) {
-      breakers.delete(uid)
-      return undefined
-    }
-    return entry
+    if (entry.openUntil > now) return entry
+    if (entry.probeUntil > now) return entry
+    entry.probeUntil = now + BREAKER_PROBE_MS
+    return undefined
   }
 
   // 账号使用统计（内存）：策略排序要用「最近用过没 / 成功率」，为这个落盘不值得
   const usageStats = new Map()
 
+  // 成功率走滑动平均（EMA，α=0.2）：终身累计会让「早期抖动过」的号被永久降权，
+  // 参考实现（workbuddy2api-panel）因此干脆把成功率从权重里拿掉了。
+  const SUCCESS_RATE_ALPHA = 0.2
+
   function noteAccountSuccess(uid) {
-    const entry = usageStats.get(uid) || { success: 0, fail: 0, lastUsedAt: 0 }
+    const entry = usageStats.get(uid) || { success: 0, fail: 0, rate: undefined, lastUsedAt: 0 }
     entry.success++
+    entry.rate = entry.rate === undefined ? 1 : entry.rate + (1 - entry.rate) * SUCCESS_RATE_ALPHA
     entry.lastUsedAt = Date.now()
     usageStats.set(uid, entry)
   }
 
   function noteAccountFailure(uid) {
-    const entry = usageStats.get(uid) || { success: 0, fail: 0, lastUsedAt: 0 }
+    const entry = usageStats.get(uid) || { success: 0, fail: 0, rate: undefined, lastUsedAt: 0 }
     entry.fail++
+    entry.rate = entry.rate === undefined ? 0 : entry.rate * (1 - SUCCESS_RATE_ALPHA)
     usageStats.set(uid, entry)
   }
 
   function successRateOf(uid) {
     const entry = usageStats.get(uid)
-    if (!entry || entry.success + entry.fail === 0) return undefined
-    return entry.success / (entry.success + entry.fail)
+    if (!entry || entry.rate === undefined) return undefined
+    return entry.rate
   }
 
   // 连续失败 3 次才熔断：30 分钟起，之后每次再加倍，封顶 6 小时
   function noteFailure(uid) {
     noteAccountFailure(uid)
-    const entry = breakers.get(uid) || { failures: 0, level: 0, openUntil: 0 }
+    const entry = breakers.get(uid) || { failures: 0, level: 0, openUntil: 0, probeUntil: 0 }
+    // 半开探测失败：这次失败就是探测结论，直接重新熔断（不再等凑够 3 次）
+    if (entry.probeUntil > 0) {
+      entry.probeUntil = 0
+      entry.failures = Math.max(entry.failures, 3)
+    }
     entry.failures++
     if (entry.failures >= 3) {
       entry.level++
@@ -361,6 +408,18 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     notify()
   }
 
+  // 上游明确说令牌死了才停用：停用后不再参与选号，面板上能看到原因。
+  // 重新登录会把账号重新启用（见登录流程的 updateAccount），所以不会永久钉死；
+  // 不停用的话这个号会一直留在候选里，每个请求白撞一次 401 + 一次续期。
+  function disableAccount(uid, reason) {
+    try {
+      updateAccount(uid, { enabled: false, disabledReason: String(reason || '').slice(0, 200) })
+      logger.warn?.(`[Trae] ${uid} 已停用：${reason}`)
+    } catch (error) {
+      logger.warn?.(`[Trae] 停用 ${uid} 失败：${error.message}`)
+    }
+  }
+
   // 静默写注册表：不触发 onChanged。余额快照变化不影响模型目录，
   // 触发重建等于每次查余额都白跑一趟远端采集
   function patchAccountQuiet(uid, patch) {
@@ -446,6 +505,10 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       deviceId: credential.device_id,
     }, versions?.get?.().trae?.appVersion)
     const lastError = []
+    // 记「上游明确拒绝令牌」的次数：v3 是权威端点（v1 会拒掉仍然有效的令牌，
+    // 所以只有 v3 的拒绝才算数），只要有一个镜像明确拒绝就说明令牌确实没救了。
+    // 某个镜像 5xx / 超时不能挡住这个结论 —— 否则一个常年挂掉的镜像会让死号永远停不掉。
+    let rejected = 0
     for (const url of built.urls) {
       try {
         const response = await request(url, {
@@ -467,6 +530,7 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
         const text = await response.text().catch(() => '')
         if (!response.ok) {
           lastError.push(`HTTP ${response.status} ${text.slice(0, 120)}`)
+          if (protocol.isRefreshRejected(response.status, text)) rejected++
           continue
         }
         const parsed = protocol.parseExchangeResponse(JSON.parse(text))
@@ -476,40 +540,68 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
         lastError.push(error.message)
       }
     }
-    throw new TraeError(`Trae v3 续期失败：${lastError.join('；').slice(0, 300)}`, 'AUTH', 502)
+    const authDead = rejected > 0
+    const error = new TraeError(
+      `Trae v3 续期失败：${lastError.join('；').slice(0, 300)}`,
+      'AUTH',
+      authDead ? 401 : 502,
+    )
+    error.authDead = authDead
+    throw error
   }
 
   async function refreshCredential(uid, { force = false } = {}) {
     if (refreshing.has(uid)) return refreshing.get(uid)
     const task = (async () => {
-      const credential = accounts.getCredential(dataDir, 'trae', uid)
-      if (!credential) throw new TraeError('账号凭据不存在', 'AUTH')
-      if (!protocol.isRefreshable(credential)) throw new TraeError('账号没有 refresh_token，请重新登录', 'AUTH')
-      const exchange = await (async () => {
-        // 先走 v1（历史端点，所有账号都认识）；v1 拒了再试 v3 —— 有设备密钥对的号
-        // 在 v1 被逐步下线后仍能续命
-        try {
-          const response = await request(`${protocol.OAUTH_HOST}${protocol.EXCHANGE_PATH}`, {
-            method: 'POST',
-            headers: protocol.oauthHeaders(),
-            body: { ClientID: 'en1oxy7wnw8j9n', RefreshToken: credential.refresh_token, ClientSecret: '-', UserID: '' },
-          })
-          if (response.ok) {
-            const parsed = protocol.parseExchangeResponse(await response.json())
-            if (parsed) return parsed
+      try {
+        const credential = accounts.getCredential(dataDir, 'trae', uid)
+        if (!credential) throw new TraeError('账号凭据不存在', 'AUTH')
+        if (!protocol.isRefreshable(credential)) throw new TraeError('账号没有 refresh_token，请重新登录', 'AUTH')
+        const exchange = await (async () => {
+          // 先走 v1（历史端点，所有账号都认识）；v1 拒了再试 v3 —— 有设备密钥对的号
+          // 在 v1 被逐步下线后仍能续命
+          let v1Rejected = false
+          let v1Transient = false
+          try {
+            const response = await request(`${protocol.OAUTH_HOST}${protocol.EXCHANGE_PATH}`, {
+              method: 'POST',
+              headers: protocol.oauthHeaders(),
+              body: { ClientID: 'en1oxy7wnw8j9n', RefreshToken: credential.refresh_token, ClientSecret: '-', UserID: '' },
+            })
+            if (response.ok) {
+              const parsed = protocol.parseExchangeResponse(await response.json())
+              if (parsed) return parsed
+              v1Transient = true
+            } else {
+              const text = await response.text().catch(() => '')
+              if (protocol.isRefreshRejected(response.status, text)) v1Rejected = true
+              else v1Transient = true
+            }
+            logger.info?.(`[Trae] ${uid} v1 续期未成功（HTTP ${response.status}），尝试 v3`)
+          } catch (error) {
+            v1Transient = true
+            logger.info?.(`[Trae] ${uid} v1 续期异常：${error.message}，尝试 v3`)
           }
-          logger.info?.(`[Trae] ${uid} v1 续期未成功（HTTP ${response.status}），尝试 v3`)
-        } catch (error) {
-          logger.info?.(`[Trae] ${uid} v1 续期异常：${error.message}，尝试 v3`)
-        }
-        if (!credential.device_private_key) {
-          throw new TraeError('Trae 续期失败且该账号没有设备密钥（v3 需要），请重新登录', 'AUTH', 401)
-        }
-        return refreshCredentialV3(credential)
-      })()
-      const next = protocol.applyRefresh(credential, exchange)
-      accounts.setCredential(dataDir, 'trae', uid, next)
-      return next
+          if (!credential.device_private_key) {
+            // v3 走不了，v1 的结论就是最终结论：只有被明确拒绝才算令牌已死；
+            // v1 只是网络抖动时不能停号（否则一次抖动就要人工去面板启用）
+            const authDead = v1Rejected && !v1Transient
+            const error = new TraeError('Trae 续期失败且该账号没有设备密钥（v3 需要），请重新登录', 'AUTH', authDead ? 401 : 502)
+            error.authDead = authDead
+            throw error
+          }
+          return refreshCredentialV3(credential)
+        })()
+        const next = protocol.applyRefresh(credential, exchange)
+        accounts.setCredential(dataDir, 'trae', uid, next)
+        return next
+      } catch (error) {
+        // 上游明确拒绝续期 → 令牌已经没救：停用并写明原因（重新登录会重新启用）。
+        // 放在这里而不是各个调用点：目录、签到、余额、补全都可能触发续期，
+        // 漏掉任何一处，死号都会继续留在池子里被反复尝试。
+        if (error?.authDead) disableAccount(uid, '续期令牌已被上游拒绝，需要重新登录')
+        throw error
+      }
     })().finally(() => refreshing.delete(uid))
     refreshing.set(uid, task)
     return task
@@ -524,10 +616,11 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       if (tried.has(entry.uid)) continue
       if (cooldownOf(entry.uid, now)) continue
       if (model && modelRateLimitOf(entry.uid, model, now)) continue
-      if (breakerOf(entry.uid, now)) continue
       if (!creditsUsable(entry)) continue
       const credential = accounts.getCredential(dataDir, 'trae', entry.uid)
       if (!credential) continue
+      // 熔断放最后判：半开探测名额只该给真正能派发的号（零积分 / 无凭据的号不该占名额）
+      if (breakerOf(entry.uid, now)) continue
       out.push({
         uid: entry.uid,
         credential,
@@ -570,10 +663,20 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       const idle = list.filter(item => item.inflight < limit)
       pool = idle.length > 0 ? idle : [list.reduce((a, b) => (a.inflight <= b.inflight ? a : b))]
     }
-    return protocol.pickByStrategy(pool, {
+    // 防惊群：默认的 order 策略永远打第一个号，并发请求会全压在同一账号上。
+    // 100ms 内刚被派发过的号先让位（与 WorkBuddy 池同口径）；全都刚用过时退化为
+    // 「最久没派发过的那个」。粘性命中不受影响 —— 保住缓存比摊开更重要。
+    const now = Date.now()
+    const fresh = pool.filter(item => now - (lastPickedAt.get(item.uid) || 0) >= MIN_PICK_GAP_MS)
+    const candidates = fresh.length > 0
+      ? fresh
+      : [...pool].sort((a, b) => (lastPickedAt.get(a.uid) || 0) - (lastPickedAt.get(b.uid) || 0))
+    const picked = protocol.pickByStrategy(candidates, {
       strategy: cfg().poolStrategy,
-      seed: (Date.now() ^ (tried.size * 7919)) >>> 0,
+      seed: (now ^ (tried.size * 7919)) >>> 0,
     })
+    if (picked) lastPickedAt.set(picked.uid, now)
+    return picked
   }
 
   function enterInflight(uid) {
@@ -594,18 +697,31 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     return expiresAt - Date.now() < 5 * 60 * 1000
   }
 
+  // 续期失败退避：令牌还没过期时以前每个请求都会再打一次续期端点，续期端点挂掉时
+  // 等于把它当心跳打。连续失败后 60s 起逐级加倍（封顶 10 分钟），一次成功即清零。
   async function resolveCredential(uid) {
     let credential = accounts.getCredential(dataDir, 'trae', uid)
     if (!credential) return undefined
     if (needsRefresh(credential) && protocol.isRefreshable(credential)) {
-      try {
-        credential = await refreshCredential(uid)
-      } catch (error) {
-        // 续期失败但令牌还没真的过期：先用旧令牌试一次（对齐渠道包的容错口径）
-        if (!protocol.isExpired(credential)) {
-          logger.warn?.(`[Trae] ${uid} 续期失败，沿用现有令牌：${error.message}`)
-        } else {
-          throw error
+      const backoff = refreshBackoff.get(uid)
+      // 退避期内且令牌还没真的过期：先用旧令牌，别再去撞续期端点
+      const skipping = backoff && backoff.until > Date.now() && !protocol.isExpired(credential)
+      if (!skipping) {
+        try {
+          credential = await refreshCredential(uid)
+          refreshBackoff.delete(uid)
+        } catch (error) {
+          const fails = (backoff?.fails || 0) + 1
+          refreshBackoff.set(uid, {
+            fails,
+            until: Date.now() + Math.min(60 * 1000 * Math.pow(2, fails - 1), 10 * 60 * 1000),
+          })
+          // 续期失败但令牌还没真的过期：先用旧令牌试一次（对齐渠道包的容错口径）
+          if (!protocol.isExpired(credential)) {
+            logger.warn?.(`[Trae] ${uid} 续期失败，沿用现有令牌：${error.message}`)
+          } else {
+            throw error
+          }
         }
       }
     }
@@ -932,8 +1048,9 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
           credential = await resolveCredential(candidate.uid)
         } catch (error) {
           // 续期失败：这个号这一轮没戏，记一次失败后换下一个
+          //（令牌已死的号在 refreshCredential 里已经停用）
           lastError = error
-          noteFailure(candidate.uid)
+          if (!error?.authDead) noteFailure(candidate.uid)
           continue
         }
 
@@ -964,15 +1081,8 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             }, now.firstByteMs)
             : null
           try {
-            let response = await request(`${protocol.AGENT_HOST}${protocol.CHAT_PATH}`, {
-              method: 'POST',
-              headers: protocol.soloHeaders(credential, true),
-              body,
-              signal: controller.signal,
-              timeout: 0,
-            })
-            if (response.status === 401 || response.status === 403) {
-              credential = await refreshCredential(candidate.uid)
+            let response
+            try {
               response = await request(`${protocol.AGENT_HOST}${protocol.CHAT_PATH}`, {
                 method: 'POST',
                 headers: protocol.soloHeaders(credential, true),
@@ -980,6 +1090,25 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
                 signal: controller.signal,
                 timeout: 0,
               })
+              if (response.status === 401 || response.status === 403) {
+                credential = await refreshCredential(candidate.uid)
+                response = await request(`${protocol.AGENT_HOST}${protocol.CHAT_PATH}`, {
+                  method: 'POST',
+                  headers: protocol.soloHeaders(credential, true),
+                  body,
+                  signal: controller.signal,
+                  timeout: 0,
+                })
+              }
+            } catch (error) {
+              // 首字超时与续期失败（TraeError）交给下面既有的分支处理；
+              // 纯传输层失败（DNS、连接被重置）在这里换号 —— 以前直接抛出去，
+              // 一次网络抖动就把整次请求打挂，路由层只能整体回落。
+              if (signal?.aborted || firstByteTimeout || error instanceof TraeError) throw error
+              noteFailure(candidate.uid)
+              lastError = new TraeError(`Trae：网络请求失败（${error.message}）`, 'NETWORK', 502)
+              switched = true
+              continue
             }
             if (!response.ok) {
               const text = await response.text().catch(() => '')
@@ -1008,11 +1137,13 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
                 // 不是「这个号坏了」，冷却已经覆盖，再熔断会白白缩小可用池。
                 // 429 同样只是限流（上面按账号×模型记），一次巡检试三个模型就会被
                 // 连续记败三次熔断 30 分钟，不能当账号故障。
-                if (response.status >= 500) noteFailure(candidate.uid)
+                // 401/403 走到这里说明续期后的新令牌仍被拒：计入熔断（连续 3 次才隔离），
+                // 不直接停用 —— 单次也可能是网关抖动。
+                if (response.status >= 500 || response.status === 401 || response.status === 403) noteFailure(candidate.uid)
                 if (protocol.isCreditExhaustedError(text)) {
                   noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
                 } else if (response.status === 429) {
-                  noteModelRateLimit(candidate.uid, bare, Math.max(decision.delayMs, RATE_LIMIT_FALLBACK_MS))
+                  noteModelRateLimit(candidate.uid, bare, rateLimitWindowMs(candidate.uid, bare, retryAfter * 1000))
                 }
                 switched = true
                 continue
@@ -1037,6 +1168,7 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             })
             noteSuccess(candidate.uid)
             noteModelSuccess(bare)
+            clearRateLimitStreak(candidate.uid, bare)
             rememberSticky(stickyKey, candidate.uid)
             noteAccountSuccess(candidate.uid)
             // 只有试成功的设备号才落盘：失败候选不写凭据，避免每次 4011 都做一次磁盘写。
@@ -1075,15 +1207,19 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
               // 额度/权益耗尽，冷却到次日 04:00。之前一律按账号 quota 冷却，一个 4011
               // 就让整个账号歇到第二天，后续请求全部秒回「账号都在…受限」。
               if (Number(error.code) === 4011) {
-                logger.warn?.(`[Trae] ${candidate.uid} ${bare} 换设备号 ${deviceSwitches} 次仍 4011，暂停该模型 1 小时`)
-                noteModelRateLimit(candidate.uid, bare, RATE_LIMIT_FALLBACK_MS)
+                const window = rateLimitWindowMs(candidate.uid, bare, 0)
+                logger.warn?.(`[Trae] ${candidate.uid} ${bare} 换设备号 ${deviceSwitches} 次仍 4011，该模型冷却 ${Math.round(window / 1000)}s`)
+                noteModelRateLimit(candidate.uid, bare, window)
               } else noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
               lastError = error
               switched = true
               continue
             }
-            // 认证失效：换下一个账号（同一个号没有第二次机会）
+            // 认证失效：换下一个账号（同一个号没有第二次机会）。
+            // 令牌已死的号在 refreshCredential 里已经停用；瞬时失败记一次熔断，
+            // 连续 3 次才隔离 —— 认证永久失效以前完全不计数，所以死号一直留在池里。
             if (error instanceof TraeError && error.code === 'AUTH') {
+              if (!error.authDead) noteFailure(candidate.uid)
               lastError = error
               switched = true
               continue
@@ -1387,6 +1523,9 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     inflight.clear()
     modelCooldowns.clear()
     modelRateLimits.clear()
+    rateLimitStreaks.clear()
+    lastPickedAt.clear()
+    refreshBackoff.clear()
     sticky.clear()
     usageStats.clear()
   }

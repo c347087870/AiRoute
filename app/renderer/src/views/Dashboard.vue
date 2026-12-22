@@ -75,8 +75,11 @@
           </thead>
           <tbody>
             <tr v-for="(log, i) in recentLogs" :key="i">
-              <td class="nowrap">{{ formatTime(log.timestamp) }}</td>
-              <td>{{ log.model }}</td>
+              <td class="nowrap" :title="formatTime(log.timestamp)">
+                <span class="cell-date">{{ timeParts(log.timestamp).date }}</span>
+                <span class="cell-clock">{{ timeParts(log.timestamp).clock }}</span>
+              </td>
+              <td><span class="cell-ellipsis" :title="log.model">{{ log.model }}</span></td>
               <td>
                 <span :class="log.status === 200 ? 'text-green' : 'text-red'">
                   {{ log.status }}
@@ -106,6 +109,14 @@ import { formatNumber, formatPercent, formatTime, calcCacheHitRate } from '../ut
 // 直接 formatNumber(null) 会显示 0，容易被误读成「真实用量为 0」
 function tokenCell(v) {
   return v === null || v === undefined ? '-' : formatNumber(v)
+}
+
+// 时间拆成日期 / 时分秒两段：窄窗口只留时分秒（最近请求基本都是当天的，
+// 完整时间挂在 title 上），表格才放得下、不必横向滚动
+function timeParts(ts) {
+  const text = formatTime(ts)
+  const i = text.indexOf(' ')
+  return i > 0 ? { date: text.slice(0, i), clock: text.slice(i + 1) } : { date: '', clock: text }
 }
 
 // 时间维度：day / month / quarter / year 由服务端 /api/token-stats/range 一次算好。
@@ -262,6 +273,21 @@ onMounted(() => { loadData() })
   white-space: nowrap;
 }
 
+/* 最近请求里的模型引用很长（channels/workbuddy-global/xxx）：单行省略、全名挂在 title 上，
+   免得整张表被撑到出现横向滚动条 */
+.cell-ellipsis {
+  display: block;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 时间列：宽窗口显示「日期 + 时分秒」，窄窗口只留时分秒（见下方媒体查询） */
+.cell-date {
+  margin-right: 5px;
+}
+
 .link-more:hover {
   text-decoration: underline;
 }
@@ -354,6 +380,23 @@ onMounted(() => { loadData() })
 
   .usage-grid {
     grid-template-columns: 1fr;
+  }
+
+  /* 窄窗口下模型列再收窄一些，五个列才放得下 */
+  .cell-ellipsis {
+    max-width: 150px;
+  }
+
+  /* 只留时分秒（完整时间在 title 里） */
+  .cell-date {
+    display: none;
+  }
+
+  /* 单元格左右内边距收一档 */
+  .table th,
+  .table td {
+    padding-left: 8px;
+    padding-right: 8px;
   }
 }
 

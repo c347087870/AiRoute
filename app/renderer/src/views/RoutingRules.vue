@@ -238,6 +238,8 @@ onActivated(() => {
   gap: 10px;
   padding: 8px 0;
   border-bottom: 1px solid var(--border-2);
+  /* 窄窗口下「删除」按钮会被下拉框顶出卡片：放不下就换行 */
+  flex-wrap: wrap;
 }
 
 .rule-row:last-of-type {
