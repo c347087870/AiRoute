@@ -2,37 +2,75 @@
  * 豆包工作桌面会话。
  *
  * 关键事实：这套接口是给客户端自己用的，请求要靠四个东西才被认成「桌面端」——
- * 登录 Cookie、桌面端的查询参数（aid=497858、channel、web_platform 等）、
+ * 登录 Cookie、桌面客户端的查询参数（aid=582478、pc_version、channel 等）、
  * 设备标识（device_id / web_id / tea_uuid），以及启动接口下发的 bot_id。
- * 少任何一个，服务端要么判 login invalid，要么报 common invalid param。
+ * 少任何一个，服务端要么判 login invalid，要么报 common invalid param，
+ * 要么把请求当成网页脚本触发人工验证。
  */
 const {  ProviderError, upstreamError  } = require('./errors.js')
 const {  parseModels, parseSsrModels, fallbackModels  } = require('./models.js')
 const {  join  } = require('node:path')
 const {  homedir  } = require('node:os')
+const {  execFileSync  } = require('node:child_process')
+const {  randomBytes  } = require('node:crypto')
 const BASE = 'https://www.doubao.com'
 
-/** 桌面端固定参数。
+/** 与已安装豆包客户端版本不一致时，服务端容易把请求判成异常客户端。 */
+const DEFAULT_CLIENT_VERSION = '2.41.16'
+const APP_RUNTIME_VERSION = '3.50.7'
+const APP_CHROMIUM_VERSION = '147.0.7727.149'
+const APP_CHANNEL = '1001'
+
+/** 客户端固定参数。
  *
- * aid 必须用 497858（网页/客户端共用的对话应用），不是 1044603——
- * 后者是另一条产品线，用它请求会拿不到工作版模型菜单。
- * web_platform 用 browser：实测网页版工作页就是这套参数，服务端照样
- * 下发了完整的 office 模型菜单。
+ * 这些值来自豆包桌面客户端 2.41.16 的入口脚本（entry-main 的 CommonParams）：
+ * aid=582478 是桌面端应用 ID，497858 是网页登录用的，拿网页参数直接打
+ * /chat/completion 会被风控判定语义验证；web_platform=desktop 配合
+ * doubao_device_platform=desktop 才是桌面客户端身份。
  */
 const DESKTOP_PARAMS = {
-  aid: '497858',
-  real_aid: '497858',
+  aid: '582478',
+  real_aid: '582478',
+  pkg_type: 'release_version',
   device_platform: 'web',
-  doubao_device_platform: 'web',
+  doubao_device_platform: 'desktop',
+  web_platform: 'desktop',
   version_code: '20800',
   language: 'zh',
   samantha_web: '1',
   'use-olympus-account': '1',
-  pkg_type: 'release_version',
-  web_platform: 'browser',
+  runtime: 'web',
 }
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36'
+/** 读取本机豆包客户端版本；读不到就用当前实测可用的版本兜底。 */
+let detectedVersion
+function detectClientVersion() {
+  const override = String(process.env.DOUBAO_CLIENT_VERSION || '').trim()
+  if (/^\d+(?:\.\d+)+$/.test(override)) return override
+  if (detectedVersion) return detectedVersion
+  if (process.platform === 'win32') {
+    try {
+      const output = execFileSync('reg', ['query', 'HKCU\\Software\\Doubao', '/v', 'Version'], {
+        encoding: 'utf8', windowsHide: true, timeout: 1500,
+      })
+      const match = output.match(/Version\s+REG_SZ\s+(\d+(?:\.\d+)+)/i)
+      if (match) {
+        detectedVersion = match[1]
+        return detectedVersion
+      }
+    } catch {}
+  }
+  detectedVersion = DEFAULT_CLIENT_VERSION
+  return detectedVersion
+}
+
+function clientUserAgent(version) {
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/${version}`
+}
+
+function traceId() {
+  return `04-${randomBytes(16).toString('hex')}-${randomBytes(8).toString('hex')}-01`
+}
 
 // 风控冷却时长。豆包的验证是按账号投的，用户不打开网页去验证就一直是拦着的，
 // 所以这里宁可等久一点，也不要在冷却期内反复试探。
@@ -156,7 +194,8 @@ class DesktopSession {
   /** 记一次风控拦截，进入冷却 */
   noteChallenge(ms = CHALLENGE_COOLDOWN) {
     this.challengeUntil = Math.max(this.challengeUntil, Date.now() + ms)
-    this.lastProbeAt = 0
+    // 从此刻开始计 30 秒，避免下一个请求立刻用 launch 探测把冷却清掉、又撞一次上游
+    this.lastProbeAt = Date.now()
   }
 
   /**
@@ -237,7 +276,9 @@ class DesktopSession {
     const local = await this.load()
     this.jar = Jar.from(local.cookies)
     this.profile = local.profile
-    this.clientVersion = local.clientVersion
+    this.clientVersion = /^\d+(?:\.\d+)+$/.test(String(local.clientVersion || ''))
+      ? String(local.clientVersion)
+      : detectClientVersion()
     this.clientInfo = local.clientInfo
 
     // passport 接口的会话过期（error_code 13）要在这里就说清楚。
@@ -301,16 +342,23 @@ class DesktopSession {
     const url = new URL(path, BASE)
     if (url.origin !== BASE) throw new Error('请求主机不匹配。')
     const client = this.clientInfo
+    const deviceId = String(client?.deviceId || '')
+    const version = this.clientVersion || DEFAULT_CLIENT_VERSION
     url.search = new URLSearchParams({
       ...DESKTOP_PARAMS,
+      os: process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux',
+      runtime_version: APP_RUNTIME_VERSION,
+      client_platform: 'pc_client',
+      chromium_version: APP_CHROMIUM_VERSION,
+      channel: APP_CHANNEL,
+      pc_version: version,
+      doubao_pc_version: version,
       ...(this.paramsOverride ?? {}),
-      ...(this.clientVersion ? { pc_version: this.clientVersion, doubao_pc_version: this.clientVersion } : {}),
       ...(client ? {
         web_id: client.webId, device_id: client.deviceId, tea_uuid: client.teaUuid,
-        // fp 用 Cookie 里真实的 s_v_web_id，拿不到就不发。
-        // 之前这里拼的是 `verify_${deviceId}`，那是个假指纹——服务端给的指纹
-        // 有自己的结构（verify_<id>_<随机串>），拼一个假的反而更像脚本。
-        ...(client.fingerprint ? { fp: client.fingerprint } : {}),
+        // 客户端 CommonParams 的 fp 约定就是 verify_${device_id}；Cookie 里的
+        // s_v_web_id 是登录会话标识，不能拿来当桌面端查询参数。
+        ...(deviceId ? { iid: deviceId, fp: `verify_${deviceId}` } : (client.fingerprint ? { fp: client.fingerprint } : {})),
         // ttwid 由 launch 下发，和 Cookie 里那份一致；不带它会少一个服务端认的身份。
         ...(client.ttwid ? { ttwid: client.ttwid } : {}),
         tz_name: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -340,6 +388,9 @@ class DesktopSession {
 
     let response
     try {
+      const cookieHeader = this.jar.headerFor(url.href)
+      const csrf = cookieHeader.match(/(?:^|;\s*)passport_csrf_token=([^;]+)/)?.[1] || ''
+      const version = this.clientVersion || DEFAULT_CLIENT_VERSION
       response = await this.fetcher(url, {
         method: body === undefined ? 'GET' : 'POST',
         redirect: 'error',
@@ -349,8 +400,9 @@ class DesktopSession {
           'Agw-Js-Conv': 'str',
           Origin: BASE,
           Referer: `${BASE}/`,
-          'User-Agent': UA,
-          Cookie: this.jar.headerFor(url.href),
+          'User-Agent': clientUserAgent(version),
+          Cookie: cookieHeader,
+          ...(csrf ? { 'X-Tt-Passport-Csrf-Token': csrf } : {}),
           ...extraHeaders,
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -468,4 +520,4 @@ function mergeCatalogs(...catalogs) {
 }
 
 
-module.exports = { BASE, DESKTOP_PARAMS, FALLBACK_BOT, userDataDirCandidates, DesktopSession }
+module.exports = { BASE, DESKTOP_PARAMS, FALLBACK_BOT, userDataDirCandidates, traceId, DesktopSession }

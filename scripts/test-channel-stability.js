@@ -559,14 +559,14 @@ async function main() {
     const urls = []
     const res = await withAxiosAdapter(async config => {
       urls.push(String(config.url))
-      if (String(config.url).startsWith('https://copilot.tencent.com')) return wbResponse(503, '{"error":"bad gateway"}')
+      if (String(config.url).startsWith('https://www.workbuddy.cn')) return wbResponse(503, '{"error":"bad gateway"}')
       return wbResponse(200, 'data: {}\n\n')
     }, () => client.chatStream({ uid: 'u1', accessToken: 'AT' }, { model: 'x' }, {}))
     assert.equal(urls.length, 2, '应只重发一次')
-    assert.ok(urls[0].startsWith('https://copilot.tencent.com'))
+    assert.ok(urls[0].startsWith('https://www.workbuddy.cn'))
     assert.ok(urls[1].startsWith('https://wb.tencentbuddy.com'))
     assert.equal(res.status, 200)
-    assert.deepEqual(res.entrySwitched, { from: 'https://copilot.tencent.com', to: 'https://wb.tencentbuddy.com' })
+    assert.deepEqual(res.entrySwitched, { from: 'https://www.workbuddy.cn', to: 'https://wb.tencentbuddy.com' })
     res.stream?.destroy?.()
     entryFailover.reset()
   })
@@ -577,7 +577,7 @@ async function main() {
     const urls = []
     const res = await withAxiosAdapter(async config => {
       urls.push(String(config.url))
-      if (String(config.url).startsWith('https://copilot.tencent.com')) {
+      if (String(config.url).startsWith('https://www.workbuddy.cn')) {
         const error = new Error('socket hang up')
         error.code = 'ECONNRESET'
         throw error
@@ -587,7 +587,7 @@ async function main() {
     assert.equal(urls.length, 2)
     assert.equal(res.status, 200)
     // 连接被重置属于「入口坏了」，要记进熔断账本
-    assert.equal(entryFailover.snapshot()['https://copilot.tencent.com'].failures, 1)
+    assert.equal(entryFailover.snapshot()['https://www.workbuddy.cn'].failures, 1)
     res.stream?.destroy?.()
     entryFailover.reset()
   })
@@ -596,7 +596,7 @@ async function main() {
     const client = require(path.join(root, 'server', 'workbuddy', 'client'))
     entryFailover.reset()
     await withAxiosAdapter(async config => {
-      if (String(config.url).startsWith('https://copilot.tencent.com')) return wbResponse(503, '{"error":"bad gateway"}')
+      if (String(config.url).startsWith('https://www.workbuddy.cn')) return wbResponse(503, '{"error":"bad gateway"}')
       return wbResponse(401, '{"error":{"code":"invalid_token"}}')
     }, async () => {
       await assert.rejects(
@@ -604,13 +604,13 @@ async function main() {
         error => {
           assert.equal(error.status, 401, '应抛备用入口的上游结论，而不是前门的 503')
           assert.match(String(error.body), /invalid_token/)
-          assert.deepEqual(error.entrySwitched, { from: 'https://copilot.tencent.com', to: 'https://wb.tencentbuddy.com' })
+          assert.deepEqual(error.entrySwitched, { from: 'https://www.workbuddy.cn', to: 'https://wb.tencentbuddy.com' })
           return true
         },
       )
     })
     // 前门的失败要记在入口账本上（下次直接走备用）
-    assert.equal(entryFailover.snapshot()['https://copilot.tencent.com'].failures, 1)
+    assert.equal(entryFailover.snapshot()['https://www.workbuddy.cn'].failures, 1)
     entryFailover.reset()
   })
 
@@ -674,7 +674,7 @@ async function main() {
     await backend.shutdown()
   })
 
-  await test('Trae：4011 换设备号用尽后按分级窗口锁这个模型（不再一律 1 小时）', async () => {
+  await test('Trae：4011 按账号级限流冷却 60s，同号只打一次并换号', async () => {
     const dir = freshDir('trae-4011-tier')
     const backend = traeBackend(dir)
     seedTrae(dir, 'u1', { expired: false })
@@ -694,9 +694,8 @@ async function main() {
       round = 2
       await backend.complete({ model: 'claude-sonnet-4.5', openAi: { messages: [{ role: 'user', content: 'b' }] } }, () => {}, undefined)
     })
-    assert.ok(first.filter(uid => uid === 'u1').length > 1, '4011 应先换设备号重试')
-    assert.equal(first.filter(uid => uid === 'u2').length, 1)
-    assert.deepEqual(second, ['u2'], '4011 用尽后应进入模型级限流冷却')
+    assert.deepEqual(first, ['u1', 'u2'], '4011 不换设备号重试：u1 只打一次后立即换 u2')
+    assert.deepEqual(second, ['u2'], 'u1 处于账号级限流冷却，第二次请求不应再打到 u1')
     await backend.shutdown()
   })
 

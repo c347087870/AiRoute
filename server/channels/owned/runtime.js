@@ -244,6 +244,7 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
       balance: typeof instance?.backend?.balance === 'function',
       test: typeof instance?.backend?.testAccount === 'function',
       checkLogin: typeof instance?.backend?.checkLogin === 'function',
+      verify: typeof instance?.backend?.verify === 'function',
     }
   }
 
@@ -471,6 +472,18 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
         return { ok: true }
       }
 
+      case 'model.clearUnavailable': {
+        // 单模型真实调用/测试成功后立即解除巡检留下的不可用标记，
+        // 否则用户验证通过后模型卡片仍然一直显示「不可用」。
+        const modelId = String(payload.modelId || payload.model || '')
+        const state = readState()
+        if (!state.unavailableModels || !state.unavailableModels[modelId]) return { ok: true, cleared: false }
+        delete state.unavailableModels[modelId]
+        writeState(state)
+        emitChanged()
+        return { ok: true, cleared: true }
+      }
+
       case 'model.applySweep': {
         // 路由层跑完可用性巡检后写回：`{ 完整模型 id: { reason } }` 只记录
         // 「实际调用没成功」的模型。不碰 disabledModels —— 用户手动关掉的
@@ -533,6 +546,16 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
         if (!entry) return { ok: false, error: `账号 ${uid} 不存在` }
         const done = await optional(provider, 'checkLogin', entry.uid)
         if (!done.supported) return { ok: false, error: `${provider} 不支持令牌校验` }
+        return { ok: true, value: { accountId: entry.id, ...(done.value || {}) } }
+      }
+
+      case 'account.verify': {
+        const uid = String(payload.accountId || payload.uid || '')
+        if (!provider || !uid) return { ok: false, error: providerError(payload?.provider) || '缺少 accountId' }
+        const entry = providerAccounts(provider).find(row => row.id === uid || row.uid === uid)
+        if (!entry) return { ok: false, error: `账号 ${uid} 不存在` }
+        const done = await optional(provider, 'verify', entry.uid)
+        if (!done.supported) return { ok: false, error: `${provider} 不支持人工验证窗口` }
         return { ok: true, value: { accountId: entry.id, ...(done.value || {}) } }
       }
 

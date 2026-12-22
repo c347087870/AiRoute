@@ -220,14 +220,14 @@ function isWafBlocked(status, body) {
 }
 
 // 是否边缘网关（APISIX/openresty）返回的 HTML 401。
-// 这类 401 只有 HTTP 状态与网关页，body 里没有业务信封（code/msg），
-// 因此单看 body 分不出「会话被吊销」还是「网关瞬时拦截」——真正的判据在
-// WWW-Authenticate 头里（见 isSessionRevoked），故策略层要拿头再判一次。
+// 双特征判定（同 TraeWorkAssistant PR #279）：必须是 HTML 文档，且带网关指纹或
+// 标准 401 标题。JSON body 里孤立出现关键词不算，防止把真实 token 失效误判成网关拦截；
+// 实测这类边缘 HTML 401 虽常带 invalid_token/revoked 头，本质是请求形态被风控拒绝。
 function isEdgeHtml401(status, body) {
   if (status !== 401) return false
   const s = String(body || '').toLowerCase()
-  return s.includes('openresty') || s.includes('apisix') ||
-    s.includes('<html') || s.includes('authorization required')
+  const htmlDoc = s.includes('<html') || s.includes('<!doctype html')
+  return htmlDoc && (s.includes('openresty') || s.includes('apisix') || s.includes('authorization required'))
 }
 
 // 取响应头里的 WWW-Authenticate（大小写不敏感；axios / node fetch 都是小写键，

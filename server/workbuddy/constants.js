@@ -2,7 +2,7 @@
 // 全部取值为逐条实测、与上游协议对齐的固定值，勿凭经验增删
 
 // ===== 域名 =====
-const CHAT_BASE_CN = 'https://copilot.tencent.com' // CN 聊天域
+const CHAT_BASE_CN = 'https://www.workbuddy.cn' // CN 聊天域（官方桌面端主入口；copilot.tencent.com 仅作故障切换备选）
 const BILLING_BASE_CN = 'https://www.codebuddy.cn' // CN 计费域
 const WEB_BASE_CN = 'https://www.workbuddy.cn' // CN 官网域
 
@@ -33,12 +33,12 @@ const ORIGIN_REFERER_CN = 'https://www.codebuddy.cn' // 出站 Origin/Referer �
 const ORIGIN_REFERER_GLOBAL = GLOBAL_BASE // 国际版 Origin/Referer 基础域
 
 // ===== 版本号（可被配置覆盖）=====
-// 2026-11-17：跟随已安装客户端 5.11.3（原 5.5.4 落后 5 个小版本）。
-// X-Client-Version 与 UA 的 WorkBuddy/<ver> 同源，落后版本会让「UA 旧、头新」自相矛盾。
-const DEFAULT_CLIENT_VERSION = '5.11.3' // UA 的 WorkBuddy/<ver>、X-IDE-Version 与 X-Client-Version
-const DEFAULT_CLI_VERSION = '2.137.1' // UA 的 CLI/<ver> 段
+// 2026-12-22：跟随当前分发包版本段 5.13.1 / 2.185.0（此前 5.11.3 / 2.137.1）。
+// UA / X-IDE-Version / X-Client-Version 同源，落后版本会与真实客户端形态不符。
+const DEFAULT_CLIENT_VERSION = '5.13.1' // UA 的 WorkBuddy/<ver>、X-IDE-Version 与 X-Client-Version
+const DEFAULT_CLI_VERSION = '2.185.0' // UA 的 CLI/<ver> 段
 const DEFAULT_IDE_VERSION = '4.12.0' // 使用端身份 codebuddy 的 UA 版本段（CodeBuddyIDE/<ver> 与 CodeBuddy/<ver>）
-const DEFAULT_DESKTOP_VERSION = '5.11.3' // 桌面端事件链版本段（官方 ideVersion = appVersion）
+const DEFAULT_DESKTOP_VERSION = '5.13.1' // 桌面端事件链版本段（官方 ideVersion = appVersion）
 const CODEBUDDY_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2' // OAuth 设备授权流程 UA
 
 // ===== 签到业务码（官方 5.11.3 mapCheckinStatus，按 code 判而非文案）=====

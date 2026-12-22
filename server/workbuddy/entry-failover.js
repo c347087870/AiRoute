@@ -1,7 +1,7 @@
 // WorkBuddy 国内版「入口故障切换」（对齐官方桌面端 productFeaturesConfig.NetworkFailover）
 //
 // 官方桌面端把国内 SaaS 的对话入口分两类：
-//   前门  www.workbuddy.cn / copilot.tencent.com（AiRoute 默认用后者）
+//   前门  www.workbuddy.cn / copilot.tencent.com（AiRoute 默认用前者，与官方桌面端一致）
 //   备用  wb.tencentbuddy.com
 // 前门出「基础设施类」错误时，同一请求换一次入口重发；备用入口再错就不再切。
 // 每个入口独立熔断：60s 窗内 3 次基础设施失败即熔断 15s，之后每次失败把窗口拉到

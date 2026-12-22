@@ -118,6 +118,14 @@ async function readViaDebugPort(debugUrl, domain = 'doubao.com', httpBase, { req
   }
 }
 
+/** 连到调试端口上的页面 target（用于写入 Cookie / 导航） */
+async function cdpForPort(port) {
+  const list = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2_000) }).then((r) => r.json())
+  const page = Array.isArray(list) ? list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) : undefined
+  if (!page) throw new Error('浏览器页面还没准备好')
+  return connect(page.webSocketDebuggerUrl)
+}
+
 /** 一步到位：找端口 → 读 Cookie。给了 port 就只试那一个 */
 async function cookiesFromDebugPort(domain = 'doubao.com', port, options) {
   const targets = await findDebugPorts(port ? [port] : DEFAULT_PORTS)
@@ -301,4 +309,4 @@ async function launchDebugBrowser({ port, profileDir, url = 'https://www.doubao.
 
 
 
-module.exports = { findDebugPorts, readViaDebugPort, cookiesFromDebugPort, browserCandidates, launchDebugBrowser }
+module.exports = { findDebugPorts, readViaDebugPort, cdpForPort, cookiesFromDebugPort, browserCandidates, launchDebugBrowser }

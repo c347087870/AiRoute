@@ -68,8 +68,8 @@ const DEFAULT_FUNCTION = 'solo_work_lite'
 
 // 版本号是**模型准入条件**：上游按 X-Ide-Version 决定返回哪些模型，
 // 版本过低时 glm-5.3 等新模型会报 4001。跟随 Trae 更新时一起动这两个值。
-const IDE_VERSION = '0.1.52'
-const IDE_VERSION_CODE = '20260811'
+const IDE_VERSION = '0.1.61'
+const IDE_VERSION_CODE = '20260820'
 
 // ── 登录页参数（按 Trae 桌面客户端实测链接对齐）──
 // 登录页按客户端形态（auth_from / client_id / 版本号）校验，版本过旧会被判成
@@ -236,10 +236,10 @@ function soloHeaders(credential, stream) {
     'Request-Traffic-Type': 'prod',
   }
   if (credential.machine_id) headers['X-Machine-Id'] = credential.machine_id
-  // 聊天请求的 X-Device-Id 不能复用登录用的 device_id：实测上游会按设备号判 4011。
-  // chat_device_id 是 provider 遇到 4011 后轮换并记账的独立设备号。
-  const deviceId = credential.chat_device_id || credential.device_id
-  if (deviceId) headers['X-Device-Id'] = deviceId
+  // 聊天设备号固定用登录时登记的 device_id：与请求体 envelope 里的 device_id 同源。
+  // 曾按 4011 轮换随机 chat_device_id 并只改头不改体，既造成头体不一致，
+  // 又把 4011 误判成设备号假限流（实际是上游账号级限流）。
+  if (credential.device_id) headers['X-Device-Id'] = credential.device_id
   return headers
 }
 

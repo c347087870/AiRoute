@@ -704,8 +704,10 @@ export function useChannelModels() {
       testController.value = null
     }
 
-    // 测试通过会让服务端清掉「连续失败」的失活标记，这里同步一次标签
+    // 测试通过会让服务端清掉「连续失败」的失活标记与「不可用」标记，
+    // 这里把模型目录一起重读，否则界面上还挂着旧的「不可用」标签
     await loadModelHealth()
+    await loadModels()
 
     const passed = tested.filter(key => modelTestResults.value[key]?.ok).length
     const failed = tested.length - passed

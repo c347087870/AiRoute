@@ -158,16 +158,19 @@ function validTraceID(s) {
   return /^[0-9a-fA-F]+$/.test(v)
 }
 
-// ===== CN 官方客户端契约（2026-12-21 对齐）=====
-// 依据 misakano7545/workbuddy2api-panel 的 internal/upstream/cn_contract_test.go：
-// 黄金头集来自 WorkBuddy 5.9.3 / 5.11.3 / 5.13.1 真机抓包，逐路径**精确**比对
-// （多发或漏发任何一个头都算偏差）。
+// ===== CN chat 官方客户端契约（2026-12-22 对齐）=====
+// 依据 smart-open/TraeWorkAssistant PR #279（#278 会话吊销修复，2026-12-21）：
+// CN 官方桌面端 chat 形态只有极简头集，多发任何客户端不发的头都会被上游判为
+// 「非真实客户端」——首次请求 200 后整条会话被吊销（invalid_token / Session has
+// been revoked），RT 连带作废。对方修复后重登实测连续 214 次请求全部 200。
 //
-// 本地此前 CN chat 漏发 17 个官方头（x-stainless-* 七件套、x-agent-type/intent/runtime、
-// x-private-data、acp-connection-id、baggage、b3、traceparent、x-b3-parentspanid），
-// 多发 2 个客户端从不发的哨兵头（X-No-Enterprise-Id / X-No-Department-Info），
-// Accept 与 X-Product 取值也与真机不同。实测后果：3 个国内号各自「首次 200 之后整条
-// 会话被吊销」（WWW-Authenticate: invalid_token / Session has been revoked），RT 连带作废。
+// chat：content-type / accept / user-agent / authorization / x-domain(www.workbuddy.cn)
+//       / x-product(SaaS) / x-request-id / x-user-id（uid 非空）
+// 不发：origin / referer / accept-language / x-requested-with / x-codebuddy-request /
+//       x-ide-* / x-machine-id / x-session-id / x-device-token / x-agent-* /
+//       x-private-data / x-stainless-* / x-conversation-* / x-request-id 以外的链路头
+//
+// 下面保留的会话头族、SDK 指纹仅用于国际版 chat 与其它业务路径，不再进入 CN chat。
 //
 // 国际版网关另有一套校验，本次不动——避免动到正在正常工作的链路。
 
@@ -296,7 +299,8 @@ function commonHeaders(account, opts = {}) {
 }
 
 // 会话头族（消息级 32 hex ID + 轮级聚合 ID + 会话 ID + 链路族）
-// X-Conversation-ID **始终发送**：国际端点收紧了通道校验，缺该头会直接
+// 仅用于国际版 chat 及历史调用方；CN chat 已收紧为极简头集，不再调用此函数。
+// X-Conversation-ID 国际版**始终发送**：国际端点收紧了通道校验，缺该头会直接
 // 400 / 11-128（conversation id missing）。
 // account 缺省（无账号上下文的直接调用）或国际版账号 → 保持原形态；
 // 国内版账号 → 按真机契约（见文件头 CN 契约注释）。
@@ -356,26 +360,35 @@ function conversationHeaders(meta = {}, account = null) {
   }
 }
 
-// 聊天请求头：CommonHeaders + 鉴权 + 账号头 + 归属头 + 会话头族 + 设备头
-function chatHeaders(account, meta = {}, opts = {}) {
-  const headers = { ...commonHeaders(account, opts) }
-  const global = isGlobalAccount(account, opts)
-  // CN chat 对齐官方 WorkBuddy 桌面端真机形态：
-  //   - misakano7545/workbuddy2api-panel 的 cn_contract_test.go（5.9.3/5.11.3 真机抓包）
-  //     把 Origin/Referer/Accept-Language/X-Machine-ID/X-Session-ID 列为 chat 的 absent 头；
-  //   - smart-open/TraeWorkAssistant 018e99b 真机复现：多带这些头会被上游判为「非真实客户端」，
-  //     首次 200 后整个会话被吊销（invalid_token / "Session has been revoked"），RT 连带作废。
-  // 客户端走 RPC（node fetch）无浏览器语义，这几个头一律不发。仅 CN 生效：
-  // 国际版（workbuddy.ai）网关另有一套校验，头集保持原样。
-  if (!global) {
-    delete headers.Origin
-    delete headers.Referer
-    delete headers['Accept-Language']
-    delete headers['X-Machine-ID']
-    delete headers['X-Session-ID']
+// CN chat 极简头集（对齐官方桌面端 chat 形态，见文件头契约注释）
+function cnChatHeaders(account, opts = {}) {
+  // 官方桌面端 UA 恒为三段式 WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cli>；
+  // 即使「使用端身份」配成 codebuddy，CN chat 也不能换成 CodeBuddyIDE 形态。
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    'User-Agent': userAgent(account, { ...opts, clientIdentity: '' }),
+    // X-Domain 跟 chat 入口主机走：官方固定 www.workbuddy.cn，不能透传登录返回的
+    // www.codebuddy.cn（域名与入口不一致可被判为非真实客户端）。
+    'X-Domain': hostOfBase(chatBaseOf(account, opts), 'www.workbuddy.cn'),
+    'X-Product': 'SaaS',
+    'X-Request-ID': newMessageID()
   }
-  // Accept：真机 chat 只发 application/json（SSE 照样收）；多带 ", text/event-stream" 属自造
-  headers.Accept = global ? 'application/json, text/event-stream' : 'application/json'
+  const accessToken = account?.accessToken || ''
+  if (accessToken) headers.Authorization = `Bearer ${accessToken}`
+  const uid = account?.uid || ''
+  if (uid) headers['X-User-Id'] = uid
+  return headers
+}
+
+// 聊天请求头：CN 极简官方形态；国际版保持 CommonHeaders + 鉴权 + 账号头 +
+// 归属头 + 会话头族 + 设备头（workbuddy.ai 网关另有一套校验）。
+function chatHeaders(account, meta = {}, opts = {}) {
+  const global = isGlobalAccount(account, opts)
+  if (!global) return cnChatHeaders(account, opts)
+
+  const headers = { ...commonHeaders(account, opts) }
+  headers.Accept = 'application/json, text/event-stream'
 
   const accessToken = account?.accessToken || ''
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`
@@ -385,36 +398,13 @@ function chatHeaders(account, meta = {}, opts = {}) {
   if (uid) headers['X-User-Id'] = uid
   else headers['X-No-User-Id'] = '1'
 
-  // 企业与域头
-  // 国际版例外（见下）：企业头与域头都写死为国际版形态，不回退登录返回的 domain
-  const enterpriseId = account?.enterpriseId || ''
-  if (global) {
-    // 国际版 chat 专属声明：显式声明「无企业」+ 域写死 workbuddy.ai。
-    // 登录返回的 domain 可能是别的取值，透传会被上游判为可疑请求
-    headers['X-No-Enterprise-Id'] = '1'
-    delete headers['X-Enterprise-Id']
-    headers['X-Domain'] = C.GLOBAL_DOMAIN_HEADER
-  } else {
-    // CN 桌面端**只发有值的**企业头：X-No-Enterprise-Id / X-No-Department-Info 是
-    // CodeBuddy CLI 的哨兵约定，桌面端从不发——多发一个客户端不存在的头同样是指纹。
-    if (enterpriseId) headers['X-Enterprise-Id'] = enterpriseId
-    else delete headers['X-No-Enterprise-Id']
-    // X-Domain 必发：缺 domain 时回落 chat base 主机名，而不是干脆不发（缺头同样可判别）
-    headers['X-Domain'] = account?.domain || hostOfBase(chatBaseOf(account, opts), 'www.workbuddy.cn')
-    delete headers['X-No-Department-Info']
-  }
+  // 国际版 chat 专属声明：显式声明「无企业」+ 域写死 workbuddy.ai。
+  // 登录返回的 domain 可能是别的取值，透传会被上游判为可疑请求。
+  headers['X-No-Enterprise-Id'] = '1'
+  delete headers['X-Enterprise-Id']
+  headers['X-Domain'] = C.GLOBAL_DOMAIN_HEADER
 
   Object.assign(headers, attribHeaders(opts))
-  if (!global) {
-    // X-Product 是 SKU 段，真机恒 SaaS（X-IDE-* 才承载产品名）；本地原先填产品名
-    headers['X-Product'] = 'SaaS'
-    // X-Private-Data：开了模型优化 → false（CN 个人号真机恒 false；企业版默认关优化 → true）
-    headers['X-Private-Data'] = enterpriseId ? 'true' : 'false'
-    headers['X-Agent-Runtime'] = 'local-agent'
-    headers['X-Agent-Type'] = 'main'
-    headers['X-Agent-Intent'] = 'craft'
-    Object.assign(headers, CN_SDK_HEADERS)
-  }
 
   const ip = opts.clientIP || ''
   if (opts.passthroughIP && ip) {
@@ -569,11 +559,11 @@ function v3ConfigDomain(account, opts = {}) {
   try {
     return new URL(chatBase).host
   } catch {
-    return 'copilot.tencent.com'
+    return 'www.workbuddy.cn'
   }
 }
 
-// chat 域：按账号区域切（国际版 workbuddy.ai / 国内版 copilot.tencent.com）
+// chat 域：按账号区域切（国际版 workbuddy.ai / 国内版 www.workbuddy.cn）
 // 优先级：显式 chatBaseCN > 账号区域 > identity.chatBase 覆盖 > 内置默认
 //
 // 注意：identity 的域名覆盖（chatBase/billingBase/webBase）语义是「给国内版换自定义端点」，

@@ -15,6 +15,7 @@ const { normalizeQuota } = require('./lib/quota')
 const { fallbackModels } = require('./lib/models')
 const { cookiesFromDebugPort, launchDebugBrowser } = require('./lib/cdp')
 const { clientInfoFromCookies } = require('./lib/cookie-import')
+const { openVerifyWindow, closeVerifyWindow } = require('./lib/verify')
 const { ProviderError } = require('./lib/errors')
 
 const PROVIDER = 'doubao'
@@ -102,8 +103,33 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
         expired: credential === undefined,
         checkinDone: entry.lastCheckinDay === today,
         lastCheckinAt: Number(entry.lastCheckinAt) || 0,
+        // 上游明确要求人工验证时持久化「需验证」标记，重启后也能在面板上看到入口
+        verifyRequired: Boolean(entry.verifyRequiredAt),
+        verifyReason: entry.verifyReason || '',
       }
     })
+  }
+
+  function markVerifyRequired(uid, reason) {
+    const entries = readRegistry()
+    const entry = entries.find(item => item.uid === uid)
+    if (!entry) return
+    const text = String(reason || '').slice(0, 300)
+    if (entry.verifyRequiredAt && entry.verifyReason === text) return
+    entry.verifyRequiredAt = Date.now()
+    entry.verifyReason = text
+    writeRegistry(entries)
+    notify()
+  }
+
+  function clearVerifyRequired(uid) {
+    const entries = readRegistry()
+    const entry = entries.find(item => item.uid === uid)
+    if (!entry || !entry.verifyRequiredAt) return
+    entry.verifyRequiredAt = 0
+    entry.verifyReason = ''
+    writeRegistry(entries)
+    notify()
   }
 
   function updateAccount(uid, patch) {
@@ -139,12 +165,26 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
     notify()
   }
 
-  function saveBinding(binding) {
+  // preserveVerify：验证窗口打开期间同步 Cookie 时保留「需验证」标记和冷却，
+// 只在窗口关闭后由 watchVerifyWindow 统一清除；否则页面自己刷新一个 Cookie
+// 就会让面板上的验证提示提前消失。
+  function saveBinding(binding, { preserveVerify = false } = {}) {
     accounts.setCredential(dataDir, PROVIDER, binding.uid, binding)
     sessions.set(binding.uid, new DesktopSession(binding))
-    // 重新登录 = 凭据换新：之前因登录态失效被停用的号要跟着恢复，
-    // 否则用户重新导入 Cookie 之后账号仍然是停用状态，面板上也看不出为什么。
-    updateAccount(binding.uid, { name: binding.name || binding.uid, enabled: true, disabledReason: '' })
+    if (preserveVerify) {
+      updateAccount(binding.uid, { name: binding.name || binding.uid })
+      return
+    }
+    // 重新登录 / 导入 Cookie = 凭据换新：清掉账号级冷却、登录态失效停用和「需验证」标记，
+    // 否则刚验证完仍会被内存里的 5 分钟冷却挡住。
+    blockedUntil.delete(binding.uid)
+    updateAccount(binding.uid, {
+      name: binding.name || binding.uid,
+      enabled: true,
+      disabledReason: '',
+      verifyRequiredAt: 0,
+      verifyReason: '',
+    })
   }
 
   function sessionFor(uid) {
@@ -171,6 +211,34 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
       return 0
     }
     return until - Date.now()
+  }
+
+  // 单号并发闸门：面板「渠道设置」里的 maxConcurrency（默认 1）。
+  // 豆包对同一会话并发很敏感，不限并发会让多个请求互相把对方挤进风控。
+  function maxConcurrencyLimit() {
+    const raw = Number((settings?.forProvider?.('doubao') || settings?.get?.() || {}).maxConcurrency)
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+  }
+
+  function abortError(signal) {
+    const reason = signal?.reason
+    if (reason instanceof Error) return reason
+    const error = new Error('请求已取消')
+    error.name = 'AbortError'
+    return error
+  }
+
+  async function acquireSlot(uid, limit, signal) {
+    if (limit <= 0) {
+      inflight.set(uid, (inflight.get(uid) || 0) + 1)
+      return
+    }
+    while ((inflight.get(uid) || 0) >= limit) {
+      if (signal?.aborted) throw abortError(signal)
+      await sleep(40)
+    }
+    if (signal?.aborted) throw abortError(signal)
+    inflight.set(uid, (inflight.get(uid) || 0) + 1)
   }
 
   // 上游明确说登录态死了：这种结论才允许停用账号（重新导入 Cookie 会重新启用）。
@@ -200,6 +268,7 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
       error.signIn = 'expired'
     }
     if (Number.isFinite(detail.resetsAt)) error.resetsAt = detail.resetsAt
+    if (code === 'captcha_required') error.verifyRequired = true
     return error
   }
 
@@ -315,16 +384,19 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
       ;[head[i], head[j]] = [head[j], head[i]]
     }
     const sequence = [...head, ...ordered.slice(5)]
+    const limit = maxConcurrencyLimit()
 
     for (const row of sequence) {
       let emitted = false
+      let acquired = false
       const forward = chunk => {
         if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') emitted = true
         onChunk(chunk)
       }
-      inflight.set(row.uid, (inflight.get(row.uid) || 0) + 1)
-      lastUsedAt.set(row.uid, Date.now())
       try {
+        await acquireSlot(row.uid, limit, signal)
+        acquired = true
+        lastUsedAt.set(row.uid, Date.now())
         const session = sessionFor(row.uid)
         const req = new Request(CHAT_URL, {
           method: 'POST',
@@ -335,9 +407,13 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
         const response = await chat(session, req)
         if (!response.ok) throw await providerErrorFrom(response)
         const usage = await consumeSse(response, forward, signal)
+        if (row.verifyRequired) clearVerifyRequired(row.uid)
         return { servedUid: row.uid, usage }
       } catch (error) {
         if (signal?.aborted || emitted) throw error
+        if (error?.code === 'captcha_required' || error?.verifyRequired) {
+          markVerifyRequired(row.uid, error.message || '上游要求人工验证')
+        }
         if (isSignInFailure(error)) {
           // 登录态被上游判死：停用并写明原因。不停用的话这个号会一直留在候选里，
           // 每个请求都要白跑一次 initialize()（两次上游调用）才失败。
@@ -356,10 +432,95 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
         lastError = error
         logger.warn?.(`[doubao] 账号 ${row.uid} 补全失败，尝试下一个：${error.message}`)
       } finally {
-        inflight.set(row.uid, Math.max(0, (inflight.get(row.uid) || 1) - 1))
+        if (acquired) inflight.set(row.uid, Math.max(0, (inflight.get(row.uid) || 1) - 1))
       }
     }
     throw lastError || new ProviderError('豆包补全失败', 502, 'upstream_error')
+  }
+
+  // 人工验证窗口：直接用账号保存的同一套 Cookie / s_v_web_id 开浏览器，
+  // 用户在窗口里发一句话完成验证。普通浏览器里验证是另一套指纹，不会同步到
+  // AirRoute 保存的会话（之前提示只让打开官网，导致验证了仍然 710022004）。
+  // 只比较会话相关 Cookie：页面里的 LARK_SUITE_DPOP 等短命 Cookie 会来回增删，
+  // 全量比较会被它带着每 2 秒触发一次「Cookie 变了」，既频繁写盘又提前清掉「需验证」。
+  const SESSION_COOKIE_RE = /^(sessionid|sessionid_ss|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|uid_tt|uid_tt_ss|user_token|passport_csrf_token|passport_csrf_token_default|s_v_web_id|ttwid|odin_tt|multi_sids|x-tt-multi-sids|n_mh)$/
+  function cookieKeyOf(cookies) {
+    const list = cookies || []
+    const picked = list.filter(c => SESSION_COOKIE_RE.test(String(c.name || '')))
+    const relevant = picked.length ? picked : list.filter(c => !String(c.name || '').startsWith('LARK_'))
+    return relevant.map(c => `${c.domain}|${c.name}=${c.value}`).sort().join('|')
+  }
+
+  function mergeClientInfo(prev, cookies) {
+    const fresh = clientInfoFromCookies(cookies)
+    const merged = { ...(prev || {}) }
+    for (const field of ['deviceId', 'webId', 'teaUuid', 'fingerprint']) {
+      if (fresh[field]) merged[field] = fresh[field]
+    }
+    merged.raw = { ...(prev?.raw || {}), ...Object.fromEntries(Object.entries(fresh.raw || {}).filter(([, v]) => v)) }
+    return merged
+  }
+
+  async function watchVerifyWindow(uid, port, initialBinding) {
+    let lastKey = cookieKeyOf(initialBinding.cookies || [])
+    const deadline = Date.now() + 10 * 60 * 1000
+    const sync = (cookies) => {
+      if (!cookies?.length) return false
+      const key = cookieKeyOf(cookies)
+      if (key === lastKey) return false
+      lastKey = key
+      const latest = accounts.getCredential(dataDir, PROVIDER, uid) || initialBinding
+      const next = {
+        ...latest,
+        version: 1,
+        uid,
+        cookies,
+        clientInfo: mergeClientInfo(latest.clientInfo, cookies),
+      }
+      saveBinding(next, { preserveVerify: true })
+      logger.info?.(`[doubao] 验证窗口同步了账号 ${uid} 的 Cookie`)
+      return true
+    }
+    while (Date.now() < deadline) {
+      await sleep(2000)
+      let found
+      try {
+        found = await cookiesFromDebugPort('doubao.com', port, { requireSession: false })
+      } catch {
+        break // 窗口被用户关掉了
+      }
+      sync(found.cookies)
+    }
+    // 窗口关闭后再读一次最终 Cookie；验证通过后的放行状态是按会话记的，
+    // 这里重建会话并清掉本地风控冷却，下一次测试就能直接验证结果。
+    try {
+      const found = await cookiesFromDebugPort('doubao.com', port, { requireSession: false })
+      sync(found.cookies)
+    } catch { /* 窗口已关 */ }
+    await closeVerifyWindow({ binding: { uid } })
+    blockedUntil.delete(uid)
+    clearVerifyRequired(uid)
+    const latest = accounts.getCredential(dataDir, PROVIDER, uid)
+    if (latest) sessions.set(uid, new DesktopSession(latest))
+    notify()
+  }
+
+  async function verify(uid) {
+    const binding = accounts.getCredential(dataDir, PROVIDER, uid)
+    if (!binding) throw new ProviderError('豆包账号未登录或凭据丢失，请重新添加账号。', 401, 'sign_in_required', { signIn: 'expired' })
+    const session = sessionFor(uid)
+    const jarCookies = [...(session.jar?.cookies?.values?.() ?? [])]
+    const currentCookies = jarCookies.length ? jarCookies : (binding.cookies || [])
+    const opened = await openVerifyWindow(session, { userInitiated: true })
+    if (!opened.opened) {
+      const reason = opened.reason || '验证窗口没有打开'
+      if (/已经开着/.test(reason)) {
+        return { opened: true, alreadyOpen: true, message: '验证窗口已经开着：请在已打开的窗口里发一句话完成验证，完成后关闭窗口。' }
+      }
+      return { opened: false, reason }
+    }
+    void watchVerifyWindow(uid, opened.port, { ...binding, cookies: currentCookies.length ? currentCookies : binding.cookies })
+    return { opened: true, message: '已打开验证窗口：在窗口里给豆包发一句话完成验证，完成后关闭窗口再回来测试。' }
   }
 
   // 浏览器登录：开一个带调试端口的浏览器窗口，用户自己登录，插件轮询 Cookie。
@@ -545,6 +706,7 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
     checkin,
     balance,
     checkLogin,
+    verify,
     refresh,
     setEvents(handlers) { events = handlers || {} },
     shutdown,

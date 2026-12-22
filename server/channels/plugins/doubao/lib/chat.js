@@ -11,7 +11,7 @@ const {  readDoubao  } = require('./stream.js')
 const {  selectModel  } = require('./models.js')
 const {  ProviderError, errorResponse, quotaWallError  } = require('./errors.js')
 const {  probeQuotaWall  } = require('./quota-wall.js')
-const {  BASE  } = require('./session.js')
+const {  BASE, traceId  } = require('./session.js')
 const {  ConversationLease, deleteConversation  } = require('./lease.js')
 const {  openVerifyWindow, autoWindowEnabled, verifyHint  } = require('./verify.js')
 const {  ConversationRegistry, conversationKey  } = require('./context.js')
@@ -61,12 +61,6 @@ async function chat(session, input, init = {}) {
     // 刚被要求过人工验证就直接返回，不再打上游。
     // 验证没过之前每多打一次都可能让解除时间推后，客户端重试时尤其明显。
     let left = session.challengeLeft?.() ?? 0
-    if (left > 0) {
-      // 用户可能已在网页过掉验证，但服务端的放行状态本地不知道。
-      // 用只读接口探测一次（至少间隔 30s），放行就提前清除冷却，避免"验证过了还要等满 5 分钟"。
-      if (session.probeChallenge) await session.probeChallenge(signal)
-      left = session.challengeLeft?.() ?? 0
-    }
     if (left > 0) {
       const minutes = Math.ceil(left / 60_000)
       // 默认不自动弹窗口（issue #24）。只在用户显式开了 DOUBAO_VERIFY_WINDOW=auto 时才开。
@@ -119,7 +113,11 @@ async function chat(session, input, init = {}) {
     const response = await session.exclusive(async () => {
       await lease.begin()
       mark('leaseBegin')
-      return session.request('/chat/completion', upstream, signal, {}, { Accept: 'text/event-stream' })
+      return session.request('/chat/completion', upstream, signal, {}, {
+        Accept: 'text/event-stream',
+        'x-flow-trace': traceId(),
+        'last-event-id': 'undefined',
+      })
     })
     mark('upstreamHeaders')
 
@@ -263,6 +261,9 @@ async function chat(session, input, init = {}) {
     return sseResponse(source, meta, prepared, abort, () => upstreamUsage, sentChars)
   } catch (error) {
     abort.abort()
+    // 建会话/拉响应头阶段被风控拦下（还没走到读流）同样要进冷却，
+    // 否则同一进程里的重试会立刻再撞一次上游，把解除时间往后推。
+    if (error?.code === 'captcha_required') session.noteChallenge?.()
     // Issue #8：上游 400 invalid_param 时把请求体（脱敏）落盘，便于定位被拒的参数。
     // 只记上游明确拒绝的情况，本地校验错误不记。
     if (error?.status === 400 && upstream && prepared) {

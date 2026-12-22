@@ -348,6 +348,7 @@ function upstreamBody(session, prepared, selected, attachments = [], reuse = und
     append_fields: [],
   })
 
+  const extraParams = selected.extraParams || {}
   return {
     client_meta: {
       bot_id: session.bot,
@@ -355,7 +356,13 @@ function upstreamBody(session, prepared, selected, attachments = [], reuse = und
       local_conversation_id: `local_${randomUUID().replaceAll('-', '')}`,
       last_section_id: '',
       last_message_index: reuse?.messageIndex ?? 0,
-      local_permissions: [],
+      // 桌面客户端发起消息时会带这三条本地权限声明；空数组会和客户端抓包不一致，
+      // 容易被判成非客户端请求。
+      local_permissions: [
+        { permission_name: 'ACCESS_COARSE_LOCATION', status: 1 },
+        { permission_name: 'ACCESS_FINE_LOCATION', status: 1 },
+        { permission_name: 'ACCESS_BACKGROUND_LOCATION', status: 1 },
+      ],
     },
     messages: [{
       local_message_id: localMessage,
@@ -372,18 +379,28 @@ function upstreamBody(session, prepared, selected, attachments = [], reuse = und
       conversation_mode: 2,
       conversation_init_option: { need_ack_conversation: true },
       conversation_init_ext: { model_item_key: selected.key, mode_id: selected.modeId, reasoning_effort: String(selected.level) },
-      model_config: { model_item_key: selected.key, model_extra_params: selected.extraParams, reasoning_effort: selected.level },
+      model_config: {
+        model_item_key: selected.key,
+        model_extra_params: {
+          memory_profile: extraParams.memory_profile ?? '300k_230',
+          total_window_size: String(extraParams.total_window_size ?? '300000'),
+        },
+        reasoning_effort: selected.level,
+      },
       aggregate_params: {
+        mention_skill_list: '[]',
+        mention_plugin_list: '[]',
+        mention_ext: '[{}]',
         conversation_mode: '2',
         mode_id: selected.modeId,
         model_item_key: selected.key,
         agent_mode: String(selected.agentMode),
         reasoning_effort: String(selected.level),
-        provider_id: selected.extraParams?.provider_id ?? '',
+        provider_id: extraParams.provider_id ?? '',
       },
       sse_recv_event_options: { support_chunk_delta: true },
-      support_lazy_fetch_stream: false,
-      recovery_option: { is_recovery: false, req_create_time_sec: Math.floor(Date.now() / 1000), append_sse_event_scene: 0 },
+      support_lazy_fetch_stream: true,
+      recovery_option: { is_recovery: false, append_sse_event_scene: 0 },
       message_from: 0,
       scene_type: 0,
       collect_id: '',
@@ -401,14 +418,37 @@ function upstreamBody(session, prepared, selected, attachments = [], reuse = und
       edit_query_id: [],
       regen_instruction: '',
       is_ai_playground: false,
-      is_old_user: false,
+      is_old_user: true,
       message_storage_type: 0,
       related_deleted_message_ids: {},
       connector_info_list: [],
+      queue_client_state: { queue_enabled: true, queue_is_empty: true, queue_submit_mode: 2 },
+      is_from_click_option: false,
+      is_from_click_softlink: false,
+      is_select_text: false,
+      no_replace_for_regen: false,
+      resend_for_regen: false,
+      shared_app_id: '',
+      shared_app_name: '',
+      ext: {
+        use_deep_think: String(selected.itemId),
+        agent_mode: String(selected.agentMode),
+        is_finish: '1',
+        conversation_init_option: '{"need_ack_conversation":true}',
+        commerce_credit_config_enable: '0',
+      },
     },
     chat_ability: {},
     user_context: [],
-    ext: { is_finish: '1', agent_mode: String(selected.agentMode), use_deep_think: String(selected.itemId) },
+    ext: {
+      is_finish: '1',
+      agent_mode: String(selected.agentMode),
+      use_deep_think: String(selected.itemId),
+      collection_id: '',
+      commerce_credit_config_enable: '0',
+      conversation_init_option: '{"project_id":"","need_ack_conversation":true}',
+      sub_conv_firstmet_type: '1',
+    },
   }
 }
 

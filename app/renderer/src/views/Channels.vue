@@ -63,6 +63,21 @@
       渠道运行时未就绪（{{ runtimeState }}）{{ runtimeError ? '：' + runtimeError : '' }}
     </div>
 
+    <!-- 上游要求人工验证时给出显眼入口：只在账号行里放一个小按钮容易被长页面淹没 -->
+    <div v-if="verifyPendingAccounts.length" class="ch-verify-alert">
+      <div class="ch-verify-copy">
+        <b>{{ verifyPendingAccounts.map(accountName).join('、') }} 需要人工验证</b>
+        <span>点右侧按钮打开同一会话的验证窗口，在窗口里发一句话；完成后关闭窗口再回来测试。</span>
+      </div>
+      <AppButton
+        variant="primary"
+        :disabled="busyKey === verifyPendingAccounts[0].id + ':verify'"
+        @click="verifyAccount(verifyPendingAccounts[0])"
+      >
+        {{ busyKey === verifyPendingAccounts[0].id + ':verify' ? '打开中…' : '打开验证窗口' }}
+      </AppButton>
+    </div>
+
     <!-- ==================== 渠道账号 ==================== -->
       <!-- 卡片拖拽是自绘的（指针事件 + 跟手浮层 + 虚线占位），不走 HTML5 原生拖拽：
            原生拖影只能是一张静态快照，配不上实时让位的卡片，看起来像两张卡在打架 -->
@@ -197,9 +212,9 @@
               <AppButton
                 v-if="channelSettingsFields(group).length"
                 variant="secondary"
-                @click="toggleSettings(group.id)"
+                @click="openChannelSettings(group.id)"
               >
-                {{ openSettings === group.id ? '收起设置' : '设置' }}
+                设置
               </AppButton>
             </div>
           </div>
@@ -250,6 +265,7 @@
                     :title="`上游限流中：${formatTime(acct.coolingUntil)} 之后自动恢复，不必手动处理`"
                   >限流 {{ cooldownText(acct.coolingUntil) }}</span>
                   <span v-if="acct.refreshError" class="ch-tag bad" :title="acct.refreshError">刷新失败</span>
+                  <span v-if="acct.verifyRequired" class="ch-tag bad" :title="acct.verifyReason || '上游要求人工验证'">需验证</span>
                   <!-- 官方禁用：Qoder 国际版出现「排队中」（10605）即判定，账号不再参与选号。
                        勾选左侧启用会一并清掉这个标记（见插件 updateAccount） -->
                   <span
@@ -276,7 +292,10 @@
                 <AppButton variant="secondary" :disabled="!supportsCheckinOf(acct) || busyKey === acct.id + ':checkin' || acct.checkinDone" :title="!supportsCheckinOf(acct) ? `${providerNameOf(acct.provider)} 没有每日签到端点` : acct.checkinDone ? `今天已签到${acct.lastCheckinAt ? '（' + formatTime(acct.lastCheckinAt) + '）' : ''}` : '只给这个账号签到'" @click="checkinAccount(acct)">
                   {{ busyKey === acct.id + ':checkin' ? '签到中…' : acct.checkinDone ? '已签' : '签到' }}
                 </AppButton>
-                                <AppButton variant="secondary" v-if="supportsAccountTest(acct)" :disabled="busyKey === acct.id + ':test'" @click="testAccount(acct)">
+                                <AppButton v-if="supportsVerify(acct)" :variant="acct.verifyRequired ? 'primary' : 'secondary'" :disabled="busyKey === acct.id + ':verify'" :title="'用该账号保存的同一会话打开豆包验证窗口，在窗口里发一句话完成人工验证'" @click="verifyAccount(acct)">
+                  {{ busyKey === acct.id + ':verify' ? '打开中…' : '去验证' }}
+                </AppButton>
+                <AppButton variant="secondary" v-if="supportsAccountTest(acct)" :disabled="busyKey === acct.id + ':test'" @click="testAccount(acct)">
                   {{ busyKey === acct.id + ':test' ? '测试中…' : '测试' }}
                 </AppButton>
                 <AppButton variant="secondary" v-if="supportsOnboarding(acct)" :disabled="busyKey === acct.id + ':onboarding'" @click="claimOnboarding(acct)">
@@ -300,56 +319,65 @@
             />
           </div>
 
-          <!-- 本渠道的运行参数：只列这家用得到的字段（Trae 是首字超时/选号/脱敏，
-               Qoder 是冷却/并发/亲和）。存的是同一个 settings 文件，只是入口跟着渠道走 -->
-          <div v-if="openSettings === group.id" class="ch-set-inline">
-            <div class="ch-set-grid">
-              <label v-for="field in channelSettingsFields(group)" :key="field.key" class="ch-set-row" :title="field.hint">
-                <span class="ch-set-label">{{ field.label }}</span>
-                <input
-                  v-if="field.type === 'bool'"
-                  type="checkbox"
-                  class="ch-check"
-                  :checked="settingValue(field, group.id) === true"
-                  @change="setSettingBool(field, group.id, $event)"
-                />
-                <select
-                  v-else-if="field.type === 'select'"
-                  class="ch-set-input"
-                  :value="settingValue(field, group.id)"
-                  @change="setSettingSelect(field, group.id, $event)"
-                >
-                  <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-                </select>
-                <input
-                  v-else
-                  type="number"
-                  class="ch-set-input"
-                  :min="field.min"
-                  :max="field.max"
-                  :step="field.step"
-                  :value="settingsDisplayValue(field, group.id)"
-                  @input="setSettingNumber(field, group.id, $event)"
-                />
-                <span class="ch-set-unit">{{ field.unit }}</span>
-              </label>
-            </div>
-            <div class="ch-set-actions">
-              <span class="text-muted ch-set-tip">{{ settingsTip }}</span>
-              <span class="ch-group-actions">
-                <AppButton :disabled="settingsBusy" @click="saveSettings">{{ settingsBusy ? '保存中…' : '保存' }}</AppButton>
-                <AppButton variant="secondary" :disabled="settingsBusy" @click="resetSettings">恢复默认</AppButton>
-              </span>
-            </div>
-          </div>
-
-          <!-- 登录入口已移除：添加账号改从页面右上角的「添加账号」菜单发起，
+          <!-- 登录入口已移除：添加账号改从页面右上角「添加账号」菜单发起，
                合并卡不需要区域下拉（菜单里直接列了每一家） -->
         </div>
       </div>
 
       <!-- 传输参数也归到每张渠道卡里（首帧 / 响应头 / 心跳），
             各渠道互不影响；页面底部不再有全局设置卡 -->
+
+    <!-- 渠道设置弹窗：不再塞在账号行下面，避免点击后展开在视野外看起来像没反应 -->
+    <div v-if="settingsGroup" class="modal-overlay" @click.self="closeChannelSettings">
+      <div class="card modal ch-set-modal" role="dialog" aria-modal="true" :aria-label="settingsGroup.name + ' 渠道设置'">
+        <div class="modal-header ch-set-modal-head">
+          <div>
+            <h2>{{ settingsGroup.name }} 设置</h2>
+            <p class="ch-set-sub">只影响这个渠道，保存后对新请求立刻生效</p>
+          </div>
+          <AppButton variant="ghost" icon-only class="modal-close" aria-label="关闭设置" @click="closeChannelSettings">×</AppButton>
+        </div>
+        <div class="ch-set-grid">
+          <label v-for="field in channelSettingsFields(settingsGroup)" :key="field.key" class="ch-set-row" :title="field.hint">
+            <span class="ch-set-label">{{ field.label }}</span>
+            <input
+              v-if="field.type === 'bool'"
+              type="checkbox"
+              class="ch-check"
+              :checked="settingValue(field, settingsGroup.id) === true"
+              @change="setSettingBool(field, settingsGroup.id, $event)"
+            />
+            <select
+              v-else-if="field.type === 'select'"
+              class="ch-set-input"
+              :value="settingValue(field, settingsGroup.id)"
+              @change="setSettingSelect(field, settingsGroup.id, $event)"
+            >
+              <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+            <input
+              v-else
+              type="number"
+              class="ch-set-input"
+              :min="field.min"
+              :max="field.max"
+              :step="field.step"
+              :value="settingsDisplayValue(field, settingsGroup.id)"
+              @input="setSettingNumber(field, settingsGroup.id, $event)"
+            />
+            <span class="ch-set-unit">{{ field.unit }}</span>
+          </label>
+        </div>
+        <div class="ch-set-actions">
+          <span class="text-muted ch-set-tip">{{ settingsTip }}</span>
+          <span class="ch-group-actions">
+            <AppButton variant="secondary" :disabled="settingsBusy" @click="resetSettings">恢复默认</AppButton>
+            <AppButton variant="secondary" :disabled="settingsBusy" @click="closeChannelSettings">关闭</AppButton>
+            <AppButton :disabled="settingsBusy" @click="saveSettings">{{ settingsBusy ? '保存中…' : '保存设置' }}</AppButton>
+          </span>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -362,6 +390,7 @@ import { slotsOf } from '../utils/channel-links.js'
 import { assetUrl } from '../utils/assets.js'
 import { usePageActions } from '../composables/usePageActions.js'
 import { usePolling } from '../composables/usePolling.js'
+import { useEscClose } from '../composables/useEscClose.js'
 import { channelsStatus, channelsRefresh, channelsRpc, getAccountHealth, getChannelSettings, updateChannelSettings } from '../api.js'
 import AppButton from '../components/AppButton.vue'
 import OauthAuthBlock from '../components/OauthAuthBlock.vue'
@@ -499,9 +528,23 @@ function channelSettingsFields(group) {
 }
 
 const openSettings = ref('')
-function toggleSettings(id) {
-  openSettings.value = openSettings.value === id ? '' : id
+const settingsGroup = computed(() => {
+  if (!openSettings.value) return null
+  const provider = PROVIDERS.find(item => item.id === openSettings.value)
+  return provider ? { id: provider.id, name: provider.name, providers: [provider] } : null
+})
+
+function openChannelSettings(id) {
+  openSettings.value = id
+  void loadSettings()
 }
+
+function closeChannelSettings() {
+  openSettings.value = ''
+}
+
+useEscClose(() => !!settingsGroup.value, closeChannelSettings)
+
 const settingsDraft = ref({})
 const settingsBusy = ref(false)
 const settingsLoaded = ref(false)
@@ -576,18 +619,20 @@ async function saveSettings() {
 }
 
 function resetSettings() {
+  const group = settingsGroup.value
+  if (!group) return
   const next = { ...(settingsDraft.value || {}) }
   const providers = { ...(next.providers || {}) }
-  for (const provider of PROVIDERS) {
+  for (const provider of group.providers) {
     const own = { ...(providers[provider.id] || {}) }
-    for (const field of CHANNEL_SETTINGS_FIELDS) {
-      if (field.default !== undefined && (field.scopes || []).includes(provider.id)) own[field.key] = field.default
+    for (const field of channelSettingsFields(group)) {
+      if (field.default !== undefined) own[field.key] = field.default
     }
     providers[provider.id] = own
   }
   next.providers = providers
   settingsDraft.value = next
-  showToast('已填入默认值，点「保存」生效', 'info', 4000)
+  showToast(`已填入 ${group.name} 的默认值，点「保存设置」生效`, 'info', 4000)
 }
 
 // 冷却剩余时间的口语写法：超过一分钟按分钟说，避免出现「限流 3598 秒」
@@ -1320,6 +1365,19 @@ async function checkinAccount(acct) {
   }
 }
 
+async function verifyAccount(acct) {
+  busyKey.value = acct.id + ':verify'
+  try {
+    const value = await channelsRpc('account.verify', { provider: acct.provider, accountId: acct.id }, 60000)
+    if (value?.opened) showToast(`${accountName(acct)}：${value.message || '已打开验证窗口'}`, undefined, 9000)
+    else showToast(`未能打开验证窗口：${value?.reason || '未知原因'}`, 'error', 7000)
+  } catch (err) {
+    showToast('打开验证窗口失败：' + err.message, 'error', 6000)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
 // 行上显示的余额文案。查不到就说查不到，不能显示 0 ——
 // 「余额 0」会被理解成「额度被清空了」，而真实原因往往是上游没给这个端点。
 function balanceText(acct) {
@@ -1481,6 +1539,14 @@ function supportsAccountTest(acct) {
   const caps = statuses.value[acct.provider]?.capabilities
   return caps ? caps.test === true : false
 }
+
+// 只有明确声明 verify 的渠道（目前是豆包）才显示「去验证」
+function supportsVerify(acct) {
+  return statuses.value[acct.provider]?.capabilities?.verify === true
+}
+
+// 后端持久化的「需人工验证」账号：页面顶部给出显眼入口，不用在账号行里找小按钮
+const verifyPendingAccounts = computed(() => accounts.value.filter(acct => acct.verifyRequired))
 
 function canClaim(p) {
   return CLAIM_PROVIDERS.includes(p.id)
@@ -1949,6 +2015,38 @@ onUnmounted(() => {
   border-radius: var(--radius-md);
 }
 
+/* 人工验证提示：醒目但不刺眼，入口按钮固定在右侧 */
+.ch-verify-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  font-size: var(--fs-small);
+  color: var(--text-1);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-text);
+  border-radius: var(--radius-md);
+}
+
+.ch-verify-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ch-verify-copy b {
+  color: var(--warn-text);
+}
+
+.ch-verify-copy span {
+  font-size: var(--fs-mini);
+  color: var(--text-2);
+}
+
 /* 一键签到的汇总行：成功后保持中性色，只有出错时才转红（与上面的运行时警报同一口径） */
 .ch-checkin-tip {
   margin-bottom: 14px;
@@ -2150,6 +2248,7 @@ body.ch-drag-active * {
 .ch-account {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-2);
@@ -2169,7 +2268,7 @@ body.ch-drag-active * {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
+  flex: 1 1 190px;
   min-width: 0;
   /* 名字与状态行并排，而状态行不收缩：窄窗口下会把账号名挤成三四行。
      放不下就让状态行整体换到下一行 */
@@ -2210,8 +2309,20 @@ body.ch-drag-active * {
 .ch-account-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* 窄窗口（含侧栏后内容不足 560px）把账号操作换到第二行：
+   否则「去验证 / 测试」等按钮会被裁掉或挤成一团 */
+@media (max-width: 820px) {
+  .ch-account-actions {
+    width: 100%;
+    padding-left: 22px;
+    justify-content: flex-start;
+  }
 }
 
 /* 「个人中心」按钮：账号行与操作行的文字按钮已经不少，用文字按钮占位省地方 */
@@ -2270,18 +2381,33 @@ body.ch-drag-active * {
   color: var(--bad-text);
 }
 
-/* 渠道设置内页：与账号卡同宽，网格排布，窄屏自动落成单列 */
-.ch-set-grid {
+/* 渠道设置弹窗：两列网格，窄屏回落单列 */
+.ch-set-modal {
+  width: 720px;
+}
+
+.ch-set-modal-head {
+  margin-bottom: 14px;
+}
+
+.ch-set-sub {
+  margin: 4px 0 0;
+  font-size: var(--fs-mini);
+  color: var(--text-3);
+}
+
+.ch-set-modal .ch-set-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 10px 18px;
-  padding: 12px 16px 4px;
+  padding: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 24px;
 }
 
 .ch-set-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 30px;
   font-size: var(--fs-small);
   color: var(--text-1);
   cursor: help;
@@ -2293,8 +2419,8 @@ body.ch-drag-active * {
 }
 
 .ch-set-input {
-  width: 84px;
-  padding: 4px 6px;
+  width: 92px;
+  padding: 5px 7px;
   font-size: var(--fs-small);
   color: var(--text-1);
   background: var(--bg-chip);
@@ -2303,30 +2429,46 @@ body.ch-drag-active * {
   font-variant-numeric: tabular-nums;
 }
 
+select.ch-set-input {
+  width: 128px;
+}
+
 .ch-set-unit {
-  min-width: 56px;
+  min-width: 54px;
   font-size: var(--fs-mini);
   color: var(--text-3);
+  white-space: nowrap;
 }
 
 .ch-set-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
-  padding: 8px 16px 14px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-2);
 }
 
 .ch-set-tip {
+  flex: 1 1 220px;
   font-size: var(--fs-mini);
   color: var(--text-3);
 }
 
-/* 渠道卡内部的设置区：与账号列表之间用虚线分隔，不另起一张卡 */
-.ch-set-inline {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--border);
+.ch-group-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 700px) {
+  .ch-set-modal .ch-set-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 </style>

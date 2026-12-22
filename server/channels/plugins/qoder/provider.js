@@ -183,6 +183,21 @@ function queueOrError(data) {
     error.retryAfterMs = Number.isFinite(seconds) ? Math.min(Math.max(seconds, 1), 120) * 1000 : 30000
     return error
   }
+  // 订阅/余额不足：上游以业务帧返回 { pricingUrl }。它不是协议错误，也不是排队，
+  // 继续让请求穿成 502 会被当成网关故障；这里转成可读的 429 并带 QUOTA 标记，
+  // 由调用方记冷却，并让上层能看出是账号没订阅而不是网关坏了。
+  const rawMessage = data?.message
+  const flatMessage = typeof rawMessage === 'string' ? rawMessage : JSON.stringify(rawMessage ?? '')
+  const hasQuotaHint = QUOTA_RE.test(flatMessage)
+  const pricingUrl = hasQuotaHint
+    ? (flatMessage.match(/https?:\\?\/\\?\/[^"'\s}]+/i)?.[0] || '').replace(/\\\//g, '/')
+    : ''
+  if (hasQuotaHint || pricingUrl) {
+    const text = pricingUrl
+      ? `账号需要开通订阅或余额不足，请在浏览器打开 ${pricingUrl} 开通后重试`
+      : '账号需要开通订阅或余额不足，请开通套餐后重试'
+    return httpError(`Qoder：${text}`, 429, { code: 'QUOTA', retryAfterMs: 60000 })
+  }
   const message = typeof data.message === 'string' && data.message.length < 200
     ? data.message
     : JSON.stringify(data.message)
@@ -902,8 +917,12 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
               break
             }
             if (isQuotaDenied(response.status, text)) {
-              noteCooldown(candidate.uid, cfg(product.id).cooldownMs)
-              lastError = httpError(`${product.displayName}：额度受限`, 429, { retryAfterMs: cfg(product.id).cooldownMs })
+              const window = cfg(product.id).cooldownMs || 60000
+              noteCooldown(candidate.uid, window)
+              const matchedUrl = String(text).match(/https?:\/\/[^"'\s]+/i)?.[0]
+              lastError = matchedUrl
+                ? httpError(`${product.displayName}：账号需要开通订阅或余额不足，请在浏览器打开 ${matchedUrl} 开通后重试`, 429, { retryAfterMs: window, code: 'QUOTA' })
+                : httpError(`${product.displayName}：额度受限`, 429, { retryAfterMs: window, code: 'QUOTA' })
               break
             }
             throw upstreamError(product, response.status, text)
@@ -984,6 +1003,12 @@ function createQoder({ dataDir, logger = console, credentials, settings, version
       } catch (error) {
         if (signal?.aborted) throw error
         if (error?.code === 'QUEUED') markOfficialDisabled(product.id, candidate.uid, error.message)
+        if (error?.code === 'QUOTA') {
+          // 订阅/余额不足是账号级限制：记冷却并换下一个候选；冷却账号在选号时排到最后
+          noteCooldown(candidate.uid, cfg(product.id).cooldownMs || error.retryAfterMs || 60000)
+          lastError = error
+          continue
+        }
         if (error?.code === 'AUTH' || error?.code === 'DUPLICATE') {
           // 换个号继续（这里不 break 外层，让它走下一个候选）
           lastError = error

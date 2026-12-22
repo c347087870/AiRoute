@@ -19,6 +19,7 @@ const crypto = require('crypto')
 
 const protocol = require('./protocol')
 const sanitize = require('./sanitize')
+const agentV3 = require('./agent-v3')
 
 const PROVIDERS = ['trae']
 const CREDENTIAL_PREFIX = 'TRAE'
@@ -31,9 +32,8 @@ const MAX_SAME_KEY_RETRY = 3
 // 同一账号两次派发的最小间隔：100ms 内刚被派发过的号先让位（与 WorkBuddy 池同口径），
 // 避免默认 order 策略下并发请求全压到第一个号上。
 const MIN_PICK_GAP_MS = 100
-// 4011 是上游按设备号判的假限流：换一个随机 16 位设备号重试（实测约 1/3 能过）。
-// 单个请求最多换 20 次，连续失败概率约万分之三，全失败才走原来的模型级限流路径。
-const MAX_DEVICE_SWITCHES = 20
+// 4011 是上游账号级限流（实测同账号换模型仍 4011、换请求形态/设备号也无效，
+// 口径同 trae2api-hub）：命中后冷却该账号 60s 起并换号，不再轮换设备号反复撞墙。
 // 积分为零的账号在多长时间内可信（快照陈旧时 fail-open，别把好号误杀）
 const CREDITS_FRESH_MS = 24 * 3600 * 1000
 
@@ -1063,10 +1063,19 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
           // 面板选的上下文档位：超过 dev 档才带 Max 三件套（buildBody 里判定）
           maxContext,
         })
+        // 新客户端对话已迁到 agent-v3（create_agent_task）：旧 SOLO 路径对
+        // 新登录凭据会无条件回 4011。请求体仍复用 buildBody 的清洗/工具别名结果。
+        const useAgentV3 = agentV3.isAgentV3Model(bare)
+        const buildAgentTask = cred => agentV3.buildTaskBody(body, bare, {
+          token: cred.access_token || cred.accessToken,
+          uid: candidate.uid,
+          deviceId: cred.device_id || cred.deviceId,
+          machineId: cred.machine_id || cred.machineId,
+          conversationId: stickyKey.startsWith('c:') ? stickyKey.slice(2) : undefined,
+        })
 
         let attempt = 0
         let switched = false
-        let deviceSwitches = 0
         while (!switched) {
           // 首字超时：只覆盖「建连 → 第一块字节」。拿到首字立刻撤掉计时器，
           // 之后的长生成交给调用方的 signal 控制（模型想很久是正常的）
@@ -1083,15 +1092,13 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
           try {
             let response
             try {
-              response = await request(`${protocol.AGENT_HOST}${protocol.CHAT_PATH}`, {
-                method: 'POST',
-                headers: protocol.soloHeaders(credential, true),
-                body,
-                signal: controller.signal,
-                timeout: 0,
-              })
-              if (response.status === 401 || response.status === 403) {
-                credential = await refreshCredential(candidate.uid)
+              if (useAgentV3) {
+                response = await agentV3.openTask(buildAgentTask(credential), credential, { signal: controller.signal })
+                if (response.status === 401 || response.status === 403) {
+                  credential = await refreshCredential(candidate.uid)
+                  response = await agentV3.openTask(buildAgentTask(credential), credential, { signal: controller.signal })
+                }
+              } else {
                 response = await request(`${protocol.AGENT_HOST}${protocol.CHAT_PATH}`, {
                   method: 'POST',
                   headers: protocol.soloHeaders(credential, true),
@@ -1099,6 +1106,16 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
                   signal: controller.signal,
                   timeout: 0,
                 })
+                if (response.status === 401 || response.status === 403) {
+                  credential = await refreshCredential(candidate.uid)
+                  response = await request(`${protocol.AGENT_HOST}${protocol.CHAT_PATH}`, {
+                    method: 'POST',
+                    headers: protocol.soloHeaders(credential, true),
+                    body,
+                    signal: controller.signal,
+                    timeout: 0,
+                  })
+                }
               }
             } catch (error) {
               // 首字超时与续期失败（TraeError）交给下面既有的分支处理；
@@ -1152,30 +1169,41 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
               throw lastError
             }
 
-            const result = await consumeSolo(response, {
-              model: bare,
-              signal: controller.signal,
-              reverse,
-              // 记账包一层：usage 帧经过时顺手累计到该账号的今日 token（servedUid 已带入）
-              onChunk: chunk => {
-                if (chunk?.type === 'usage') noteTokenUsage(chunk.usage?.uid, chunk.usage?.totalTokens)
-                onChunk(chunk)
-              },
-              servedUid: candidate.uid,
-              onFirstChunk: () => {
-                if (timer) clearTimeout(timer)
-              },
-            })
+            const result = useAgentV3
+              ? await agentV3.consumeAgentV3(response, {
+                signal: controller.signal,
+                reverse,
+                restoreName: (name, rev) => sanitize.restoreToolName(name, rev),
+                makeError: (message, code) => new TraeError(`Trae：${message}`, String(code), 502),
+                onChunk: chunk => {
+                  if (chunk?.type === 'usage') noteTokenUsage(chunk.usage?.uid, chunk.usage?.totalTokens)
+                  onChunk(chunk)
+                },
+                servedUid: candidate.uid,
+                onFirstChunk: () => {
+                  if (timer) clearTimeout(timer)
+                },
+              })
+              : await consumeSolo(response, {
+                model: bare,
+                signal: controller.signal,
+                reverse,
+                // 记账包一层：usage 帧经过时顺手累计到该账号的今日 token（servedUid 已带入）
+                onChunk: chunk => {
+                  if (chunk?.type === 'usage') noteTokenUsage(chunk.usage?.uid, chunk.usage?.totalTokens)
+                  onChunk(chunk)
+                },
+                servedUid: candidate.uid,
+                onFirstChunk: () => {
+                  if (timer) clearTimeout(timer)
+                },
+              })
             noteSuccess(candidate.uid)
             noteModelSuccess(bare)
             clearRateLimitStreak(candidate.uid, bare)
+            clearRateLimitStreak(candidate.uid, '*')
             rememberSticky(stickyKey, candidate.uid)
             noteAccountSuccess(candidate.uid)
-            // 只有试成功的设备号才落盘：失败候选不写凭据，避免每次 4011 都做一次磁盘写。
-            if (deviceSwitches > 0) {
-              accounts.setCredential(dataDir, 'trae', candidate.uid, credential)
-              logger.info?.(`[Trae] ${candidate.uid} ${bare} 4011 自愈成功（更换设备号 ${deviceSwitches} 次）`)
-            }
             return result
           } catch (error) {
             if (signal?.aborted) throw error
@@ -1193,25 +1221,23 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             // 流内可换号错误：只有**还没吐内容**时才换号（吐了一半重放会重复计费）
             const rotatable = error instanceof TraeError && protocol.ROTATABLE_STREAM_ERRORS.has(Number(error.code))
             if (rotatable) {
-              // 4011 多数是上游按 X-Device-Id 判的假限流，不是账号或模型真限流：
-              // 换一个全新的设备号重试同账号，成功的设备号随凭据落盘，后续继续用。
-              if (Number(error.code) === 4011 && deviceSwitches < MAX_DEVICE_SWITCHES) {
-                let nextDeviceId = protocol.generateDeviceId()
-                while (nextDeviceId === (credential.chat_device_id || credential.device_id)) nextDeviceId = protocol.generateDeviceId()
-                deviceSwitches++
-                credential = { ...credential, chat_device_id: nextDeviceId }
-                lastError = error
-                continue
-              }
-              // 4011 是频率超限（soft-rate），只限这个账号在这个模型上；1005/4008 才是
-              // 额度/权益耗尽，冷却到次日 04:00。之前一律按账号 quota 冷却，一个 4011
-              // 就让整个账号歇到第二天，后续请求全部秒回「账号都在…受限」。
+              // 4011 是上游账号级限流（实测同账号换模型、换请求形态与设备号均仍 4011）：
+              // 冷却整个账号 60s 起并换号，绝不换设备号反复撞上游（那只会把限流窗口拖长）。
+              // 1005/4008 才是额度/权益耗尽，冷却到次日 04:00。
               if (Number(error.code) === 4011) {
-                const window = rateLimitWindowMs(candidate.uid, bare, 0)
-                logger.warn?.(`[Trae] ${candidate.uid} ${bare} 换设备号 ${deviceSwitches} 次仍 4011，该模型冷却 ${Math.round(window / 1000)}s`)
-                noteModelRateLimit(candidate.uid, bare, window)
-              } else noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
-              lastError = error
+                const window = rateLimitWindowMs(candidate.uid, '*', 0)
+                logger.warn?.(`[Trae] ${candidate.uid} ${bare} 上游 4011 限流，账号冷却 ${Math.round(window / 1000)}s`)
+                noteCooldown(candidate.uid, 'rate', window)
+                lastError = new TraeError(
+                  `Trae 账号 ${candidate.name || candidate.uid} 被上游限流（4011），已冷却 ${Math.round(window / 1000)}s`,
+                  'RATE_LIMITED',
+                  429,
+                  window,
+                )
+              } else {
+                noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
+                lastError = error
+              }
               switched = true
               continue
             }
@@ -1246,16 +1272,18 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     if (lastError) throw lastError
     const any = usableAccounts('')
     if (any.length === 0) throw new TraeError('Trae 没有可用账号，请先登录', 'AUTH', 401)
-    throw new TraeError(`Trae 的账号都在 ${bare} 上受限，请稍后再试`, 'QUOTA_EXCEEDED', 429)
+    throw new TraeError(`Trae 的账号都在 ${bare} 上被上游限流（4011）或额度不足，已暂停调度，请稍后重试`, 'QUOTA_EXCEEDED', 429)
   }
 
   // ── 登录 ──
 
   // 起一次登录：返回登录 URL 与 state。回调由本地 HTTP 服务接收（shared/login-server）。
   async function startLogin() {
-    const machineId = protocol.generateMachineId()
+    const localFp = agentV3.localTraeFingerprint()
+    // 登录与聊天共用客户端真实指纹（agent-v3 会校验设备一致性；随机设备号会被 4011）
+    const machineId = localFp?.machineId || protocol.generateMachineId()
     // 官方的 device_id 是 16 位纯数字；机器标识仍是 32 位 hex
-    const deviceId = protocol.generateDeviceId()
+    const deviceId = localFp?.deviceId || protocol.generateDeviceId()
     const state = accounts.randomSuffix()
     // PKCE 与设备密钥对必须与这一轮绑定：授权码换证时要用同一份 verifier 与公钥
     const pkce = protocol.pkcePair()
