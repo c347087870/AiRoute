@@ -756,6 +756,9 @@ async function channelTestAttempt(model, signal, onFirstChunk) {
   const collector = channelSse.createCollector(model)
   await rt.complete({
     model,
+    // 测试 / 巡检不是真实对话：豆包这类会在客户端侧边栏留会话的渠道，
+    // 请求结束就把上游会话删掉，不登记复用，免得每测一次多一条「ping测试」
+    ephemeral: true,
     // 测的就是「用户在面板里选的那一档」：档位存在渠道源的模型项里，
     // 不带上会让测试走全局默认档，测出来的结果与真实请求不是一回事
     maxContext: modelMaxContextOf(model),
@@ -1876,7 +1879,10 @@ app.get('/api/workbuddy/oauth/poll', async (req, res) => {
     const result = await workbuddy.oauthPoll(state)
     res.json(result)
   } catch (err) {
-    // 登录未完成属正常轮询状态，返回 done:false 让前端继续
+    // 登录未完成属正常轮询状态，返回 done:false 让前端继续。
+    // 但终局失败（企业空间令牌被拒、uid 非法、state 过期）必须 done:true ——
+    // 否则前端只认 done 字段，会永远停在「等待登录」，浏览器那边却已经显示成功。
+    if (err.terminal) return res.json({ done: true, ok: false, error: err.message })
     res.json({ done: false, message: err.message })
   }
 })

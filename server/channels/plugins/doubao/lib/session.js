@@ -12,8 +12,11 @@ const {  parseModels, parseSsrModels, fallbackModels  } = require('./models.js')
 const {  join  } = require('node:path')
 const {  homedir  } = require('node:os')
 const {  execFileSync  } = require('node:child_process')
-const {  randomBytes  } = require('node:crypto')
+const {  randomBytes , randomUUID  } = require('node:crypto')
 const BASE = 'https://www.doubao.com'
+
+/** 客户端埋点链路头。固定值，长度/形状与桌面客户端一致。 */
+const FLOW_TRACE = '04-0000000000000000000000000000000-0000000000000000-01'
 
 /** 与已安装豆包客户端版本不一致时，服务端容易把请求判成异常客户端。 */
 const DEFAULT_CLIENT_VERSION = '2.41.16'
@@ -79,17 +82,14 @@ const CHALLENGE_COOLDOWN = 5 * 60_000
 /**
  * 两次对话请求之间的最小间隔。
  *
- * **默认 0（不限制）**——真实用户不会一秒打一次，人手问一句要几十秒，
- * 插件自己限速纯属多余，还会拖慢正常对话。
- *
- * 这个开关是给调试和批量验证用的：那种场景才会一秒连着发好几个请求，
- * 而密集请求正是豆包风控最敏感的特征，一旦进验证状态要等很久才恢复。
- * 调试验证时设 `DOUBAO_MIN_GAP_MS=10000` 之类，强制自己放慢。
+ * 默认 1.5 秒：正常对话远慢于这个速度，基本无感；自动化连续测试时能把
+ * 「一秒打一次」这种豆包风控最敏感的模式压下来。
+ * 调试验证想更保守可设 `DOUBAO_MIN_GAP_MS=10000`，设为 0 则关闭限制。
  */
 function minGapMs() {
-  const raw = Number(process.env.DOUBAO_MIN_GAP_MS)
-  if (Number.isFinite(raw) && raw > 0) return raw
-  return 0
+  const raw = process.env.DOUBAO_MIN_GAP_MS
+  if (raw !== undefined && raw !== '' && Number.isFinite(Number(raw)) && Number(raw) >= 0) return Number(raw)
+  return 1500
 }
 
 /** 没有客户端时用的 bot_id 兜底值（豆包工作桌面端的默认助手） */
@@ -129,8 +129,11 @@ class Jar {
   static from(cookies) {
     const jar = new Jar()
     for (const cookie of cookies) {
-      const key = `${cookie.domain}|${cookie.path || '/'}|${cookie.name}`
-      jar.cookies.set(key, { ...cookie })
+      // domain 统一去掉前导点：CDP 与 Set-Cookie 两种来源写法不一致，
+      // 归一化后同名 Cookie 才能正确覆盖而不是并存两份。
+      const domain = String(cookie.domain || '').replace(/^\./, '')
+      const key = `${domain}|${cookie.path || '/'}|${cookie.name}`
+      jar.cookies.set(key, { ...cookie, domain })
     }
     return jar
   }
@@ -166,16 +169,25 @@ class Jar {
         else if (key === 'expires') { const t = Date.parse(v); if (!Number.isNaN(t)) cookie.expires = Math.floor(t / 1000) }
         else if (key === 'secure') cookie.secure = true
       }
+      // 同名 Cookie 先清掉：浏览器里 host-only 与 Domain 两种写法可以并存，
+      // 但在这里并存会让 headerFor 拼出 `sessionid=旧; sessionid=新` 两条，
+      // 上游取到哪条不可控。轮换时只保留最新的一份。
+      for (const [key, existing] of this.cookies) {
+        if (existing.name !== name) continue
+        const d = existing.domain.replace(/^\./, '')
+        if (host === d || host.endsWith(`.${d}`) || d.endsWith(`.${host}`)) this.cookies.delete(key)
+      }
       this.cookies.set(`${cookie.domain}|${cookie.path}|${cookie.name}`, cookie)
     }
   }
 }
 
 class DesktopSession {
-  constructor(binding, { fetcher = fetch, importer } = {}) {
+  constructor(binding, { fetcher = fetch, importer, onCookiesChanged } = {}) {
     this.binding = binding
     this.fetcher = fetcher
     this.importer = importer
+    this.onCookiesChanged = onCookiesChanged
     this.readyAt = 0
     // 串行化：同一账号同一时刻只跑一个对话请求。
     // 并发打上游既容易触发风控，也会让会话清理错乱。
@@ -254,7 +266,9 @@ class DesktopSession {
 
   async ready(signal) {
     signal?.throwIfAborted()
-    if (Date.now() - this.readyAt < 60_000) return
+    // 10 分钟一次：passport + launch 每次都会打两个上游接口，60 秒一次太频繁，
+    // 也容易让风控觉得这台「客户端」一直在重复握手。
+    if (Date.now() - this.readyAt < 600_000) return
     this.pending ??= this.initialize().finally(() => { this.pending = undefined })
     await this.pending
     signal?.throwIfAborted()
@@ -338,6 +352,14 @@ class DesktopSession {
     this.readyAt = Date.now()
   }
 
+  // Cookie 里那份 s_v_web_id（形状是 verify_xxxx_yyy）。查询参数的 fp 要和它一致。
+  cookieFingerprint() {
+    try {
+      const header = this.jar.headerFor(`${BASE}/`)
+      return header.match(/(?:^|;\s*)s_v_web_id=([^;]+)/)?.[1] || ''
+    } catch { return '' }
+  }
+
   buildUrl(path, params = {}) {
     const url = new URL(path, BASE)
     if (url.origin !== BASE) throw new Error('请求主机不匹配。')
@@ -356,11 +378,17 @@ class DesktopSession {
       ...(this.paramsOverride ?? {}),
       ...(client ? {
         web_id: client.webId, device_id: client.deviceId, tea_uuid: client.teaUuid,
-        // 客户端 CommonParams 的 fp 约定就是 verify_${device_id}；Cookie 里的
-        // s_v_web_id 是登录会话标识，不能拿来当桌面端查询参数。
-        ...(deviceId ? { iid: deviceId, fp: `verify_${deviceId}` } : (client.fingerprint ? { fp: client.fingerprint } : {})),
+        // fp 必须和 Cookie 里的 s_v_web_id 完全一致：两者不一致时服务端认为
+        // 「查询参数是拼的、Cookie 是真的」，直接判脚本并转人工验证。
+        // 拿不到 Cookie 值时才退回 verify_${device_id}（客户端启动参数里的兜底形状）。
+        ...(this.cookieFingerprint() ? { fp: this.cookieFingerprint() }
+          : deviceId ? { iid: deviceId, fp: `verify_${deviceId}` }
+            : (client.fingerprint ? { fp: client.fingerprint } : {})),
         // ttwid 由 launch 下发，和 Cookie 里那份一致；不带它会少一个服务端认的身份。
         ...(client.ttwid ? { ttwid: client.ttwid } : {}),
+        // 桌面客户端每个页面实例都有一个 web_tab_id（随机 UUID）。反代固定不带，
+        // 是「同一台设备、同一个标签页」的明显异常，风控会拿它做区分度。
+        web_tab_id: randomUUID(),
         tz_name: Intl.DateTimeFormat().resolvedOptions().timeZone,
       } : {}),
       ...(this.country ? { region: this.country, sys_region: this.country } : {}),
@@ -397,7 +425,13 @@ class DesktopSession {
         signal: requestSignal,
         headers: {
           'Content-Type': 'application/json',
-          'Agw-Js-Conv': 'str',
+          Accept: '*/*',
+          // 真客户端这里带两段（"str, str"），只带一段时网关按旧版客户端处理
+          'Agw-Js-Conv': 'str, str',
+          // 桌面客户端会把这两条透传下来：last-event-id 用于断线续传，
+          // x-flow-trace 是端上埋点链路。反代缺这两条会被当成"非客户端流量"。
+          'last-event-id': 'undefined',
+          'x-flow-trace': FLOW_TRACE,
           Origin: BASE,
           Referer: `${BASE}/`,
           'User-Agent': clientUserAgent(version),
@@ -414,7 +448,12 @@ class DesktopSession {
     }
 
     const setCookies = response.headers.getSetCookie?.() ?? []
-    if (setCookies.length) this.jar.absorb(url.href, setCookies)
+    if (setCookies.length) {
+      this.jar.absorb(url.href, setCookies)
+      // 上游轮换的 Cookie（Set-Cookie）必须回写凭据：只在内存 jar 里生效的话，
+      // 下一次 initialize() 会按磁盘上的旧值重建 jar，把轮换后刚拿到的新会话 Cookie 丢掉。
+      this.onCookiesChanged?.([...this.jar.cookies.values()].map(cookie => ({ ...cookie })))
+    }
     if (!response.ok) {
       const type = response.headers.get('content-type') || ''
       const payload = type.includes('json')
@@ -448,7 +487,7 @@ class DesktopSession {
   /** 模型菜单（按账号缓存 60 秒；在线拿不到就用内置基线） */
   async models(signal, force = false) {
     await this.ready(signal)
-    if (!force && this.catalog && Date.now() - this.catalogAt < 60_000) return this.catalog
+    if (!force && this.catalog && Date.now() - this.catalogAt < 600_000) return this.catalog
 
     // 并发去重：同一时刻只允许一个请求去拉模型列表。
     // 不做的话，缓存没命中时（比如刚启动、几个客户端同时发请求）会同时打上游，
@@ -462,7 +501,7 @@ class DesktopSession {
 
   /** 真正去拉模型列表。并发控制交给外层。 */
   async loadModels(signal, force = false) {
-    if (!force && this.catalog && Date.now() - this.catalogAt < 60_000) return this.catalog
+    if (!force && this.catalog && Date.now() - this.catalogAt < 600_000) return this.catalog
 
     // 先试在线接口。真正带多模型的那份数据由网页 SSR loader 取，
     // 这个接口通常只返回 entry_list；落空后再取 /chat 的 HTML 解析 SSR。

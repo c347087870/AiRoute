@@ -56,7 +56,7 @@
               <OauthAuthBlock
                 :title="loginTitle(ch.id)"
                 :url="loginUrl(ch.id)"
-                :message="rawLoginMessage(ch.id)"
+                :message="loginHint(ch.id)"
                 cancel-text="取消授权"
                 @cancel="cancelChannelLogin(ch.id)"
               />
@@ -363,6 +363,16 @@ function rawLoginMessage(id) {
   return logins.value[id]?.message || ''
 }
 
+// 终局失败的原因（企业空间令牌被拒 / state 过期）：直接当正文提示，别只放 title
+function loginError(id) {
+  return logins.value[id]?.error || ''
+}
+
+// 授权区块正文：终局失败时优先显示失败原因
+function loginHint(id) {
+  return loginError(id) || rawLoginMessage(id)
+}
+
 // 读各家的账号状态。任一家失败只影响它自己那一格
 async function loadChannelAccounts() {
   const results = await Promise.allSettled([
@@ -463,6 +473,12 @@ function pollWorkbuddyLogin(id, state) {
       delete loginTimers[id]
       const next = { ...logins.value }
       delete next[id]
+      // 终局失败（企业空间令牌被拒 / state 过期）：把原因留在面板上，别静默收起
+      if (data.ok === false) {
+        next[id] = { error: data.error || data.message || '登录未完成，请重新发起' }
+        logins.value = next
+        return
+      }
       logins.value = next
       await loadChannelAccounts()
     } catch {

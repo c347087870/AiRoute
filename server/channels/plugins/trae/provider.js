@@ -1036,6 +1036,9 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
     const stickyKey = stickyKeyOf(openAi)
     const tried = new Set()
     let lastError
+    // 本次轮转里是否撞到过 access_rejected（接口族级拒绝）：用于给出准确原因，
+    // 不再把它说成「账号被限流/封禁」。
+    let accessRejected = false
 
     while (tried.size < MAX_ROTATE) {
       const candidate = pickCandidate(tried, stickyUidFor(stickyKey), bare)
@@ -1156,6 +1159,19 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
                 // 连续记败三次熔断 30 分钟，不能当账号故障。
                 // 401/403 走到这里说明续期后的新令牌仍被拒：计入熔断（连续 3 次才隔离），
                 // 不直接停用 —— 单次也可能是网关抖动。
+                // access_rejected 例外：那是接口族级拒绝，跟这个号本身无关，记进去等于
+                // 把所有号一起熔断（实测两号同时被判「限流」就是这么来的）。
+                if (protocol.isAccessRejected(text)) {
+                  accessRejected = true
+                  logger.warn?.(`[Trae] ${candidate.uid} ${bare} 上游 access_rejected（接口族被拒，非账号限流）`)
+                  lastError = new TraeError(
+                    'Trae 上游拒绝了该请求（access_rejected，接口族级限制，与账号限流无关）',
+                    'UPSTREAM_REJECTED',
+                    502,
+                  )
+                  switched = true
+                  continue
+                }
                 if (response.status >= 500 || response.status === 401 || response.status === 403) noteFailure(candidate.uid)
                 if (protocol.isCreditExhaustedError(text)) {
                   noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
@@ -1221,25 +1237,35 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             // 流内可换号错误：只有**还没吐内容**时才换号（吐了一半重放会重复计费）
             const rotatable = error instanceof TraeError && protocol.ROTATABLE_STREAM_ERRORS.has(Number(error.code))
             if (rotatable) {
-              // 4011 是上游账号级限流（实测同账号换模型、换请求形态与设备号均仍 4011）：
-              // 冷却整个账号 60s 起并换号，绝不换设备号反复撞上游（那只会把限流窗口拖长）。
+              // 4011 有两种，处置完全不同（实测 2026-12-28）：
+              //   · 带 access_rejected/[U002] → 上游把这条接口族关了（不带 Authorization 也 4011，
+              //     换域名/版本/设备/模型都一样），与账号、额度无关。此时冷却账号、把模型标不可用
+              //     都是谎报「被封」，且会让整池饿死。只换号、不惩罚、不改任何状态。
+              //   · 纯 4011 → 账号级限流，冷却整个账号 60s 起并换号，绝不换设备号反复撞上游。
               // 1005/4008 才是额度/权益耗尽，冷却到次日 04:00。
               if (Number(error.code) === 4011) {
-                const window = rateLimitWindowMs(candidate.uid, '*', 0)
-                logger.warn?.(`[Trae] ${candidate.uid} ${bare} 上游 4011 限流，账号冷却 ${Math.round(window / 1000)}s`)
-                noteCooldown(candidate.uid, 'rate', window)
-                lastError = new TraeError(
-                  `Trae 账号 ${candidate.name || candidate.uid} 被上游限流（4011），已冷却 ${Math.round(window / 1000)}s`,
-                  'RATE_LIMITED',
-                  429,
-                  window,
-                )
-              } else {
-                noteCooldown(candidate.uid, 'quota', protocol.nextQuotaReset() - Date.now())
-                lastError = error
+                if (protocol.isAccessRejected(error.body || error.message)) {
+                  accessRejected = true
+                  logger.warn?.(`[Trae] ${candidate.uid} ${bare} 上游 access_rejected（接口族被拒，非账号限流）`)
+                  lastError = new TraeError(
+                    'Trae 上游拒绝了该请求（access_rejected，接口族级限制，与账号限流无关）',
+                    'UPSTREAM_REJECTED',
+                    502,
+                  )
+                } else {
+                  const window = rateLimitWindowMs(candidate.uid, '*', 0)
+                  logger.warn?.(`[Trae] ${candidate.uid} ${bare} 上游 4011 限流，账号冷却 ${Math.round(window / 1000)}s`)
+                  noteCooldown(candidate.uid, 'rate', window)
+                  lastError = new TraeError(
+                    `Trae 账号 ${candidate.name || candidate.uid} 被上游限流（4011），已冷却 ${Math.round(window / 1000)}s`,
+                    'RATE_LIMITED',
+                    429,
+                    window,
+                  )
+                }
+                switched = true
+                continue
               }
-              switched = true
-              continue
             }
             // 认证失效：换下一个账号（同一个号没有第二次机会）。
             // 令牌已死的号在 refreshCredential 里已经停用；瞬时失败记一次熔断，
@@ -1247,6 +1273,18 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
             if (error instanceof TraeError && error.code === 'AUTH') {
               if (!error.authDead) noteFailure(candidate.uid)
               lastError = error
+              switched = true
+              continue
+            }
+            // 4001 config item is empty：这个账号（租户）名下没有该模型的配置，不是账号坏了。
+            // 只记模型不可用，不动账号熔断，否则换个模型试三次就把好号隔离 30 分钟。
+            if (error instanceof TraeError && String(error.code) === '4001') {
+              noteModelFailure(bare)
+              lastError = new TraeError(
+                `Trae：账号未下发模型 ${bare} 的配置（4001 config item is empty），请改选其他模型或在客户端确认该模型可用`,
+                'MODEL_UNAVAILABLE',
+                400,
+              )
               switched = true
               continue
             }
@@ -1269,7 +1307,17 @@ function createTrae({ dataDir, logger = console, credentials, login, settings, v
       }
     }
 
-    if (lastError) throw lastError
+    if (lastError) {
+      if (accessRejected) {
+        throw new TraeError(
+          'Trae 上游拒绝了这条接口（access_rejected）：该接口族在当前客户端版本下被限制，'
+            + '不是账号被封、也不是额度用完；换号无效，需等待上游放开或协议更新',
+          'UPSTREAM_REJECTED',
+          502,
+        )
+      }
+      throw lastError
+    }
     const any = usableAccounts('')
     if (any.length === 0) throw new TraeError('Trae 没有可用账号，请先登录', 'AUTH', 401)
     throw new TraeError(`Trae 的账号都在 ${bare} 上被上游限流（4011）或额度不足，已暂停调度，请稍后重试`, 'QUOTA_EXCEEDED', 429)

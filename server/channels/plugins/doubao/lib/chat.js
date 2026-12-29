@@ -50,6 +50,9 @@ async function chat(session, input, init = {}) {
     let body
     try { body = await request.json() }
     catch (cause) { throw new ProviderError(`请求不是合法 JSON：${cause.message}`, 400, 'invalid_json', { cause }) }
+    // 渠道测试 / 巡检的一次性调用（provider 从 request.ephemeral 透传过来的标记）。
+    // 这类调用不该在用户侧边栏留会话，也不该进会话复用登记，走完由 lease.finish() 删掉。
+    const ephemeral = body?._airoute_ephemeral === true
 
     // Codex 走 Responses 协议时传的是 input 而不是 messages，先折成 chat 形状
     if (isResponses) body = responsesToChat(body)
@@ -173,7 +176,7 @@ async function chat(session, input, init = {}) {
         // 为止，而下一轮带着新 user 来查时前缀往前推了一格，算出来是另一个
         // 键，于是永远不命中——这就是复用从没生效过的根因。
         // 现在存「含本轮回复」对应的那个键，与下一轮查询结果严格相等。
-        if (ackedId) {
+        if (ackedId && !ephemeral) {
           let reply
           try { reply = decodeReply(rawContent, prepared) }
           catch { reply = { role: 'assistant', content: rawContent } }
@@ -184,6 +187,10 @@ async function chat(session, input, init = {}) {
           }
           const { key: nextKey } = conversationKey([...prepared.conversation, assistantEntry], selected)
           if (nextKey !== 'empty') {
+            // 同一句单轮测试重复跑时每次都落在同一个 nextKey 上，直接覆盖会丢掉
+            // 旧记录：那条服务端会话再也查不到、也永远删不掉，侧边栏里就是一堆
+            // 重复的「ping测试」。覆盖前先记下旧的，换个会话后顺手删掉。
+            const previous = await registry.get(nextKey).catch(() => undefined)
             await registry.put(nextKey, {
               conversationId: ackedId,
               messageIndex: lastIndex + 2,
@@ -193,14 +200,21 @@ async function chat(session, input, init = {}) {
             // 把会话所有权交给 registry。不能再走 lease.finish() 的服务端删除，
             // 否则下一轮拿着 id 过去，服务端那边已经删掉了。
             await lease.release()
+            if (previous?.conversationId && String(previous.conversationId) !== String(ackedId)) {
+              deleteConversation(session, previous.conversationId).catch(() => {})
+            }
             // 淘汰过期/超量记录时顺手清服务端会话，别留着没人用的会话
             registry.prune((record) => deleteConversation(session, record.conversationId)).catch(() => {})
           }
         }
       } catch (error) {
         failure = error
-        // 复用的会话出错说明这条链废了，清掉键下一轮重新建
-        if (reuse) registry.delete(ctxKey).catch(() => {})
+        // 复用的会话出错说明这条链废了，清掉键下一轮重新建；服务端那条也跟着删掉，
+        // 不然它就从侧边栏里多出来一条谁也认不回的孤儿会话
+        if (reuse) {
+          registry.delete(ctxKey).catch(() => {})
+          deleteConversation(session, reuse.conversationId).catch(() => {})
+        }
         // 被风控拦一次就进入冷却，后面的请求别再往上撞
         if (error?.code === 'captcha_required') {
           session.noteChallenge?.()

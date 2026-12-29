@@ -14,10 +14,19 @@ const BASE_KEY = Buffer.from('6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351f
 const CLIENT_VERSION = '3.4.38'
 const CLIENT_VERSION_CODE = '20261124'
 const APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8'
+// 旧 SOLO 端点 llm_utils_chat 已被上游整族封锁（无 Authorization 也回 4011 access_rejected），
+// 所以所有模型统一走 chat_v3 的 create_agent_task；保留集合是为了兼容显式指定。
 const AGENT_V3_MODELS = new Set(['deepseek-v4.1-flash-1214'])
 
 function isAgentV3Model(model) {
-  return AGENT_V3_MODELS.has(String(model || '').trim())
+  // 旧 SOLO 端点（llm_utils_chat）已被上游整族封锁（不带 Authorization 也 4011
+  // access_rejected），所以线上所有模型统一走 chat_v3 的 create_agent_task。
+  // 只有回归测试要验证旧协议的错误处置时才用 AIROUTE_TRAE_LEGACY_PROTOCOL=1 切回去，
+  // 那时仍按显式集合分流。
+  if (process.env.AIROUTE_TRAE_LEGACY_PROTOCOL === '1') {
+    return AGENT_V3_MODELS.has(String(model || '').trim())
+  }
+  return !!String(model || '').trim()
 }
 
 // ── 本机 Trae 客户端指纹 ──
@@ -345,14 +354,98 @@ function renderVariables(uid, deviceId, modelKey, prompt, systemPrompt) {
   }
 }
 
+// chat_v3 是只读 Chat agent：create_agent_task 里带的 mcp_tool_list 上游根本不交给模型
+// （实测 tool_cache_data.groups 恒为空、模型回答「没有可用工具」）。客户端工具只能走提示桥接：
+// 把工具清单写进系统提示，要求模型输出 <opencode_tool_call>{"name":..,"input":..}</opencode_tool_call>
+// 文本块，再由 consumeAgentV3 解析回标准 tool-call（格式与 Trae2api-cn 的桥接口径一致）。
+const TOOL_OPEN = '<opencode_tool_call>'
+const TOOL_CLOSE = '</opencode_tool_call>'
+
+function bridgeToolDefs(payload) {
+  const tools = payload?.tools
+  const choice = payload?.tool_choice
+  let choiceName = null
+  if (typeof choice === 'string') {
+    const low = choice.trim().toLowerCase()
+    if (low === 'none') return []
+    if (low && !['auto', 'required', 'any'].includes(low)) choiceName = choice.trim()
+  } else if (choice && typeof choice === 'object') {
+    const fn = choice.function || choice
+    choiceName = String(fn.name || '').trim() || null
+  }
+  const defs = []
+  const seen = new Set()
+  if (Array.isArray(tools)) {
+    for (const tool of tools) {
+      if (!tool || typeof tool !== 'object') continue
+      const fn = tool.function || tool
+      const name = String(fn.name || '').trim()
+      if (!name || seen.has(name) || (choiceName && name !== choiceName)) continue
+      let parameters = fn.parameters
+      if (typeof parameters === 'string') {
+        try { parameters = JSON.parse(parameters) } catch { parameters = {} }
+      }
+      if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) parameters = {}
+      defs.push({ name, description: String(fn.description || ''), parameters })
+      seen.add(name)
+    }
+  }
+  return defs
+}
+
+function toolBridgePrompt(payload, defs) {
+  if (!defs.length) return ''
+  const choice = payload?.tool_choice
+  const lines = [
+    'You are connected to an external API client that executes client tools on the caller side.',
+    'Available client tools (JSON array of {name, description, parameters}):',
+    JSON.stringify(defs),
+    'Tool calling protocol: to call one or more client tools, output ONLY blocks in the exact format below and nothing else in that turn:',
+    TOOL_OPEN + '{"name":"tool_name","input":{}}' + TOOL_CLOSE,
+    'Rules:',
+    '- Use the exact declared tool name; "input" must match the tool parameter schema.',
+    '- Emit no prose, explanation, or final answer in the same turn as a tool call block, and do not wrap the block in a code fence.',
+    '- Wait for the tool result message before continuing.',
+    '- If the conversation already contains the tool result for your last call, answer from that result directly; never repeat the identical tool call.',
+    '- When no tool is needed, answer the user directly without any opencode_tool_call block.',
+    '- Never claim a tool ran unless you emitted a block for it; do not invent tool results.',
+  ]
+  const low = typeof choice === 'string' ? choice.trim().toLowerCase() : ''
+  if (low === 'required' || low === 'any') {
+    lines.push('- Tool choice is required: you must request one of the available client tools before answering.')
+  } else if (choice && typeof choice === 'object') {
+    const fn = choice.function || choice
+    if (fn?.name) lines.push(`- Tool choice requires calling the client tool named ${fn.name}.`)
+  }
+  if (payload?.parallel_tool_calls === false) lines.push('- Request at most one tool per turn.')
+  return lines.join('\n')
+}
+
+function parseBridgeCall(raw) {
+  let obj = parseJson(String(raw || '').trim())
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  if (obj.tool_call && typeof obj.tool_call === 'object') obj = obj.tool_call
+  const fn = obj.function && typeof obj.function === 'object' ? obj.function : {}
+  const name = String(obj.name || obj.tool || obj.tool_name || fn.name || '').trim()
+  if (!name) return null
+  let input = obj.input ?? obj.arguments ?? obj.args ?? obj.parameters ?? fn.arguments ?? fn.parameters ?? {}
+  if (typeof input === 'string') { const parsed = parseJson(input); input = parsed && typeof parsed === 'object' ? parsed : {} }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) input = {}
+  return { id: 'call_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24), name, arguments: JSON.stringify(input) }
+}
+
 function buildTaskBody(soloPayload, modelKey, { token, uid, deviceId, machineId, conversationId }) {
   const payload = soloPayload || {}
   const { prompt, systemPrompt } = flattenMessages(payload.messages)
-  const { servers, names } = toolSpecs(payload)
+  const defs = bridgeToolDefs(payload)
+  const bridge = toolBridgePrompt(payload, defs)
+  // 桥接生效时不再发 mcp_tool_list（chat_v3 不会把它交给模型，发了只会误导排查）
+  const { servers, names } = bridge ? { servers: [], names: {} } : toolSpecs(payload)
+  const fullSystem = bridge ? [systemPrompt, bridge].filter(Boolean).join('\n\n') : systemPrompt
   const convId = conversationId && /^[0-9a-f-]{36}$/i.test(conversationId) ? conversationId : deriveConversationId(payload.messages, uid)
   const queryItems = [{ type: 'text', data: { content: prompt } }]
   const query = JSON.stringify(queryItems)
-  const rawRules = systemPrompt ? [{ file_path: 'SYSTEM_INSTRUCTIONS.md', content: systemPrompt, rule_type: 'always_apply' }] : []
+  const rawRules = fullSystem ? [{ file_path: 'SYSTEM_INSTRUCTIONS.md', content: fullSystem, rule_type: 'always_apply' }] : []
   return {
     agent_id: null,
     tunnel_id: null,
@@ -364,15 +457,19 @@ function buildTaskBody(soloPayload, modelKey, { token, uid, deviceId, machineId,
     device_id: String(deviceId || uid),
     ide_version: CLIENT_VERSION,
     plugin_channel: 'stable_cn',
-    agent_type: 'solo_agent',
-    function: 'solo_agent',
+    // 用 chat_v3 而不是 solo_agent（实测 2026-12-28）：
+    //   solo_agent → 403 {"code":4011,"message":"access_rejected [U002]"}（该 agent 类型对本租户关闭）
+    //   chat_v3    → 200 + 正常 SSE（thought 增量 + history 收尾带正文）
+    // is_solo_mode/mode_type/session_type 必须一起改，否则上游按 SOLO 口径解析又回 4011。
+    agent_type: 'chat_v3',
+    function: 'chat_v3',
     config_name: modelKey,
     model_name: modelKey,
     config_source: 1,
     agent_version: 'v3',
-    mode_type: 2,
-    is_solo_mode: true,
-    session_type: 'side_chat',
+    mode_type: 0,
+    is_solo_mode: false,
+    session_type: 'chat',
     permission_profile_id: 'auto_approval',
     extra: { auth_token: String(token || ''), user_scope: 'marscode' },
     query,
@@ -383,7 +480,7 @@ function buildTaskBody(soloPayload, modelKey, { token, uid, deviceId, machineId,
     mcp_tool_list: servers,
     mcp_tool_name: names,
     render_context: {
-      variables: JSON.stringify(renderVariables(uid, deviceId, modelKey, prompt, systemPrompt)),
+      variables: JSON.stringify(renderVariables(uid, deviceId, modelKey, prompt, fullSystem)),
       references: {},
     },
     request_seq: 1,
@@ -478,8 +575,31 @@ function unwrapToolCall(toolName, argsObj, allowed) {
   return { name, args: argsObj && typeof argsObj === 'object' && !Array.isArray(argsObj) ? argsObj : {} }
 }
 
+// history 事件里的最后一条 assistant 正文。messages 是 JSON 字符串（偶发对象），
+// content 可能是纯字符串或 [{type:'text',text}] 数组。解析失败一律返回 ''。
+function lastAssistantText(evt) {
+  let raw = evt && evt.history_data && evt.history_data.messages
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw) } catch { return '' }
+  }
+  const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.raw_messages) ? raw.raw_messages : null)
+  if (!list) return ''
+  for (let i = list.length - 1; i >= 0; i--) {
+    const msg = list[i]
+    if (!msg || msg.role !== 'assistant') continue
+    const content = msg.content
+    if (typeof content === 'string') return content
+    if (Array.isArray(content)) {
+      return content.filter(p => p && p.type === 'text' && typeof p.text === 'string').map(p => p.text).join('')
+    }
+    return ''
+  }
+  return ''
+}
+
 async function consumeAgentV3(response, { onChunk, onFirstChunk, signal, reverse, restoreName, servedUid, makeError }) {
   const reader = response.body.getReader()
+  let streamText = ''
   const decoder = new TextDecoder()
   let buffer = ''
   let eventName = ''
@@ -493,10 +613,63 @@ async function consumeAgentV3(response, { onChunk, onFirstChunk, signal, reverse
   let firstEvent = true
   const toolSlots = new Map()
   const toolOrder = []
+  // 提示桥接（见 buildTaskBody）：正文里的 <opencode_tool_call> 块要还原成标准 tool-call，
+  // 不能原样当正文吐给客户端。pendingText 只扣住「可能是半个开标签」的尾巴，其余文本照常流式输出。
+  let pendingText = ''
+  const bridgeCalls = []
 
   const fail = (code, message) => {
     const err = makeError(message || 'agent-v3 error', code)
     throw err
+  }
+
+  const emitText = text => {
+    if (!text) return
+    emitted = true
+    hasText = true
+    onChunk({ type: 'text-delta', text })
+  }
+
+  const openTagSuffixLen = s => {
+    const max = Math.min(s.length, TOOL_OPEN.length - 1)
+    for (let len = max; len > 0; len--) {
+      if (TOOL_OPEN.startsWith(s.slice(s.length - len))) return len
+    }
+    return 0
+  }
+
+  const drainBridgeText = final => {
+    for (;;) {
+      if (!pendingText) break
+      const openAt = pendingText.indexOf(TOOL_OPEN)
+      if (openAt === -1) {
+        // 已产出工具调用块后，块外的空白（通常是收尾换行）不算正文
+        if (bridgeCalls.length > 0 && !pendingText.trim()) { pendingText = ''; break }
+        const keep = final ? 0 : openTagSuffixLen(pendingText)
+        const flush = pendingText.slice(0, pendingText.length - keep)
+        pendingText = keep ? pendingText.slice(pendingText.length - keep) : ''
+        emitText(flush)
+        break
+      }
+      if (openAt > 0) {
+        const before = pendingText.slice(0, openAt)
+        pendingText = pendingText.slice(openAt)
+        if (before && !(bridgeCalls.length > 0 && !before.trim())) emitText(before)
+      }
+      const closeAt = pendingText.indexOf(TOOL_CLOSE, TOOL_OPEN.length)
+      if (closeAt === -1) {
+        if (!final) break
+        // 流结束时仍是半截标签：当普通文本吐出，不吞掉模型的内容
+        emitText(pendingText)
+        pendingText = ''
+        break
+      }
+      const inner = pendingText.slice(TOOL_OPEN.length, closeAt).trim()
+      pendingText = pendingText.slice(closeAt + TOOL_CLOSE.length)
+      const call = parseBridgeCall(inner)
+      if (call) bridgeCalls.push(call)
+      else emitText(TOOL_OPEN + inner + TOOL_CLOSE)
+    }
   }
 
   const dispatch = () => {
@@ -535,9 +708,10 @@ async function consumeAgentV3(response, { onChunk, onFirstChunk, signal, reverse
         onChunk({ type: 'reasoning-delta', text: reasoning })
       }
       if (typeof text === 'string' && text) {
-        emitted = true
-        hasText = true
-        onChunk({ type: 'text-delta', text })
+        if (name === 'thought') streamText += text
+        else streamText = text
+        pendingText += text
+        drainBridgeText(false)
       }
       return
     }
@@ -556,6 +730,24 @@ async function consumeAgentV3(response, { onChunk, onFirstChunk, signal, reverse
       const args = data.arguments
       if (args !== undefined && args !== null && args !== '') slot.fragments.push(args)
       else if (data.args !== undefined && data.args !== null) slot.fragments.push(data.args)
+      return
+    }
+    if (name === 'history') {
+      // chat_v3 的正文走这里：正文增量可能出现在 thought（data.thought），收尾的
+// history 事件又会给一份完整 raw_messages。按「已发内容」对齐，只补差量，
+// 避免同一段答案被吐两遍（实测 2026-12-28：不加对齐会得到「连接正常连接正常」）。
+      const text = lastAssistantText(data)
+      if (text && text.length > streamText.length && text.startsWith(streamText)) {
+        const delta = text.slice(streamText.length)
+        streamText = text
+        pendingText += delta
+        drainBridgeText(false)
+      } else if (text && !streamText) {
+        // 前面一个字都没发过（有的模型不发 thought 增量）：整段补发
+        streamText = text
+        pendingText += text
+        drainBridgeText(false)
+      }
       return
     }
     if (name === 'token_usage') {
@@ -607,6 +799,10 @@ async function consumeAgentV3(response, { onChunk, onFirstChunk, signal, reverse
     try { reader.releaseLock() } catch {}
   }
 
+  // 流收尾：把桥接缓冲里剩下的半截标签/文本冲出去，再把解析出的工具调用并入调用列表
+  drainBridgeText(true)
+  pendingText = ''
+
   const calls = []
   const allowed = reverse?.__allowedToolNames || null
   for (const key of toolOrder) {
@@ -621,6 +817,13 @@ async function consumeAgentV3(response, { onChunk, onFirstChunk, signal, reverse
       name: restored,
       arguments: JSON.stringify(unwrapped.args || {}),
     })
+  }
+  for (const bc of bridgeCalls) {
+    let name = String(bc.name || '').trim()
+    if (!name) continue
+    if (allowed && !allowed.includes(name) && name.startsWith('client_') && allowed.includes(name.slice(7))) name = name.slice(7)
+    const restored = restoreName ? restoreName(name, reverse) : name
+    calls.push({ index: calls.length, id: bc.id, name: restored, arguments: bc.arguments })
   }
 
   if (calls.length) {

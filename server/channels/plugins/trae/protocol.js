@@ -1125,6 +1125,16 @@ function isAccountRestrictedError(body) {
   return text.includes('账号存在异常') || text.includes('已被限制使用') || /"code"\s*:\s*11140(?![0-9])/.test(text)
 }
 
+// 上游接口族级拒绝：`{"code":4011,"message":"access_rejected [U002]"}`。
+// 实测（2026-12-28）与账号无关：同 token 不带 Authorization 仍 4011，换域名 /
+// 客户端版本 / 设备号 / 模型全部一样；而同一 token 打 create_agent_task 能过鉴权
+// 走到业务校验（400 binding: ...）。也就是说这是**端点/协议层**被关，不是限流。
+// 按限流处置（冷却账号 60s 起、把模型标不可用）只会谎报「账号被封」并饿死整池。
+function isAccessRejected(body) {
+  const text = errorText(body)
+  return /access_rejected/i.test(text) || /\[U\d{3,5}\]/.test(text)
+}
+
 // 续期被上游**明确拒绝**（令牌失效 / 吊销）才算「这个号只能重新登录」。
 // 只有这类结论才允许停用账号：网络错误、429、5xx 都可能只是瞬时抖动，
 // 拿它们停号会把好号永久钉死（要人工去面板启用），而抖动过去后它本来还能用。
@@ -1156,7 +1166,11 @@ function retryPlan(status, body, attempt = 0, retryAfterSeconds = 0) {
   }
   // 502 多半是上游网关瞬时抖动：同号重试一次比立刻换号便宜
   if (code === 502) return { action: attempt === 0 ? RETRY.RETRY : RETRY.SWITCH, delayMs: 500 }
-  if (code === 401 || code === 403) return { action: RETRY.SWITCH, delayMs: 0 }
+  if (code === 401 || code === 403) {
+    // 接口族拒绝：与账号、额度都无关，换号也不会好，但也不能停号/冷却
+    if (isAccessRejected(body)) return { action: RETRY.SWITCH, delayMs: 0, accessRejected: true }
+    return { action: RETRY.SWITCH, delayMs: 0 }
+  }
   // 400 其余是请求本身的问题（context 超长等），换号无意义
   if (code === 400) return { action: RETRY.FATAL, delayMs: 0 }
   if (code >= 500) return { action: RETRY.SWITCH, delayMs: 0 }
@@ -1322,6 +1336,7 @@ module.exports = {
   isThinkingSignatureError,
   isCreditExhaustedError,
   isAccountRestrictedError,
+  isAccessRejected,
   isRefreshRejected,
   nextQuotaReset,
   pickByStrategy,

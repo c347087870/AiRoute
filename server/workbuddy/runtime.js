@@ -261,12 +261,40 @@ async function oauthStart(realm) {
   return { state, url: authUrl, realm: want }
 }
 
+// 企业切换会话（token_source=enterprise_switch）以前一律判死（chat 网关回 invalid_token、
+// refresh 随后被吊销）。但不能凭 token_source 一刀切：不同租户策略不一样，直接拒绝会
+// 把本来能用的号挡在门外。落盘前用一条最小 chat 请求实测一次：
+//   · 401 + invalid_token → 确认这个令牌不能对话，拒收；
+//   · 200 / 其它错误（网络、5xx）→ 不能证明不行，照常收下。
+async function probeEnterpriseSession(auth, opts) {
+  try {
+    const body = JSON.stringify({
+      model: 'auto',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+    })
+    const res = await client.chatStream(auth, body, { ...opts, meta: {} })
+    try { res?.data?.destroy?.() } catch {}
+    return { ok: true }
+  } catch (e) {
+    const status = Number(e.status || e.response?.status || 0)
+    const text = String(e.body || e.bodyText || e.message || '')
+    if (status === 401 && /invalid[_ ]token/i.test(text)) return { rejected: true, detail: 'invalid_token' }
+    return { ok: true, inconclusive: true }
+  }
+}
+
 // 轮询 OAuth 结果：完成则落盘 + 热加载进池
 async function oauthPoll(state) {
   const r = ensure()
   cleanupLogins(r)
   const sess = r.logins.get(state)
-  if (!sess) throw new Error('unknown or expired state（请重新发起添加账号）')
+  if (!sess) {
+    // state 不存在：服务重启过、或超过 15 分钟 TTL。属终局，前端要停止等待。
+    const err = new Error('授权会话已失效（服务重启或超时），请重新发起添加账号')
+    err.terminal = true
+    throw err
+  }
 
   // 先用「用户选择的区域」取 token —— 必须早于任何 token.domain 的使用：
   // token 尚未取回时引用它会抛 TDZ ReferenceError，导致轮询恒失败、账号永远不落盘
@@ -280,7 +308,10 @@ async function oauthPoll(state) {
   const account = await client.oauthFetchAccount(state, token.accessToken, opts)
   const uid = account?.uid || ''
   if (!authMod.validUID(uid)) {
-    throw new Error('上游返回的 uid 含非法字符，拒绝落盘（防路径穿越）')
+    const err = new Error('上游返回的 uid 含非法字符，拒绝落盘（防路径穿越）')
+    err.terminal = true
+    r.logins.delete(state)
+    throw err
   }
 
   const auth = {
@@ -296,6 +327,28 @@ async function oauthPoll(state) {
     deviceToken: '',
     filePath: authMod.pathFor(r.authDir, uid)
   }
+  // 企业切换会话（token_source=enterprise_switch）不能用来对话：chat 网关直接回
+  // 401 invalid_token，refresh 也随之被吊销，落盘只会得到一个「看起来健康但永远失败」
+  // 的死号（2026-12-28 三个国内号都是这么来的）。登录时就拒绝，让用户当场知道
+  // 要退出企业空间，而不是过几天发现国内池全空。
+  if (authMod.jwtTokenSource(auth.accessToken) === 'enterprise_switch') {
+    const probe = await probeEnterpriseSession(auth, opts)
+    if (probe.rejected) {
+      const err = new Error(
+        '本次授权签发自浏览器企业空间：实测该令牌对话被网关拒绝（401 invalid_token），refresh 也会随之被吊销，已拒绝保存。'
+          + '请先在浏览器里退出 WorkBuddy 企业空间（切回个人空间）后再重新登录授权。'
+      )
+      err.code = 'enterprise_session_login_rejected'
+      err.status = 422
+      // terminal：这是终局失败，轮询必须停下来并把原因显示给用户。
+      // 不标记的话面板只看到 done:false，会永远停在「等待登录」。
+      err.terminal = true
+      r.logins.delete(state)
+      throw err
+    }
+    r.log(`workbuddy: 账号 ${uid.slice(0, 8)} 是企业空间令牌，但 chat 探测通过，按可用账号保存`)
+  }
+
   authMod.saveAtomic(auth)
   r.pool.add(auth)
   r.pool.revive(uid) // 全新登录 = 人工恢复口径
@@ -1186,15 +1239,25 @@ function applyErrorPolicy(r, uid, err, model) {
 async function handleGatewayUnauthorized(r, auth, err) {
   const pool = r.pool
   const uid = auth.uid
-  // APISIX/openresty 边缘 HTML 401 虽常带 "invalid_token / Session has been revoked"
-  // 的 WWW-Authenticate，但实证是请求形态被风控拒绝，不是凭证失效（同 TraeWorkAssistant
-  // PR #279）：直接短退避、不禁用账号、不触发 refresh（避免无谓轮换 RT）。
-  if (errMod.isEdgeHtml401(err.status, err.body)) {
+  // 边缘 HTML 401 分两种，必须分开处置（实测 2026-12-28）：
+  //   · 没有 invalid_token 声明 → 请求形态被风控拒绝，短退避、不禁用、不轮换 RT；
+  //   · 带 invalid_token（APISIX Bearer challenge）→ 网关明确否决了这个 AT。
+  //     此时同一账号的 refresh 会回 `invalid_grant: refresh token revoked`，
+  //     说明凭证真的死了。旧逻辑把这一类也当「风控瞬时拦截」，于是死号每轮
+  //     白打一次 401 只换来 30s 退避，面板永远不提示重新登录，国内池长期空转。
+  const invalidToken = errMod.isInvalidTokenChallenge(err.wwwAuthenticate)
+  if (errMod.isEdgeHtml401(err.status, err.body) && !invalidToken) {
     pool.cooldown(uid, pool.COOL_SOFT, jitterDuration(30000), '网关 401（边缘 HTML，按请求形态风控拒绝处置）')
-    r.pushLog('chat', `网关边缘 HTML 401 → 短退避 30s，不禁用账号、不轮换 RT uid=${uid.slice(0, 8)}`, 'warn')
+    r.pushLog('chat', `网关边缘 HTML 401（无 invalid_token）→ 短退避 30s，不禁用账号、不轮换 RT uid=${uid.slice(0, 8)}`, 'warn')
     return false
   }
+  if (invalidToken) {
+    r.pushLog('chat', `网关 401 带 invalid_token → 交给 refresh 求证凭证是否已吊销 uid=${uid.slice(0, 8)}`, 'warn')
+  }
   const revoked = errMod.isSessionRevoked(err.wwwAuthenticate)
+  // refresh 自己给出的吊销结论（invalid_grant: refresh token revoked）也要写进原因，
+  // 否则面板只说「refresh 求证失败」，用户看不出是凭证被上游吊销。
+  let refreshRevoked = false
 
   if (!revoked) {
     const now = Date.now()
@@ -1233,6 +1296,7 @@ async function handleGatewayUnauthorized(r, auth, err) {
       // 判死条件：refresh 显式声明吊销（权威），或 refresh 也回会话失效 / 网关 401。
       // 其余失败（网络 / 5xx / 单纯 invalid_grant）无法判定，不判死、短退避。
       const dead = res.revoked || res.kind === errMod.ERR_KIND.SESSION_DEAD || res.kind === errMod.ERR_KIND.GATEWAY_UNAUTHORIZED
+      refreshRevoked = !!(res.revoked || res.kind === errMod.ERR_KIND.SESSION_DEAD)
       if (!dead) {
         pool.cooldown(uid, pool.COOL_SOFT, jitterDuration(30000), 'gateway 401（refresh 求证未果）')
         r.pushLog('chat', `网关 401 → refresh 求证未果（${res.kind || 'unknown'}），不判死、短退避 uid=${uid.slice(0, 8)}`, 'warn')
@@ -1242,14 +1306,22 @@ async function handleGatewayUnauthorized(r, auth, err) {
     }
   }
 
-  // 会话已作废：只能重新登录
+  // 会话已作废：只能重新登录。
+  // 企业切换会话（token_source=enterprise_switch）是这类死号的主要来源：浏览器停留在
+  // 企业空间时完成 OAuth，签出的 AT 会被 chat 网关判 invalid_token，RT 也随之吊销。
+  // 把这个成因写进原因里，用户才知道「退出企业空间再登录」，否则重登一次还是死号。
+  const enterpriseSession = authMod.jwtTokenSource(auth.accessToken) === 'enterprise_switch'
+  const reasonText = revoked || refreshRevoked
+      ? '会话已被上游吊销（refresh token revoked），需重新登录'
+      : '网关 401 且 refresh 求证失败，会话已失效，需重新登录'
   pool.disable(
     uid,
-    revoked
-      ? '会话已被上游吊销（invalid_token / Session has been revoked），需重新登录'
-      : '网关 401 且 refresh 求证失败，会话已失效，需重新登录'
+    [
+      reasonText,
+      enterpriseSession ? '本次令牌签发自浏览器企业空间（token_source=enterprise_switch）：请先退出企业空间再重新登录授权' : ''
+    ].filter(Boolean).join('；')
   )
-  r.pushLog('chat', `账号会话已被上游吊销 → 禁用并等待重新登录 uid=${uid.slice(0, 8)}`, 'warn')
+  r.pushLog('chat', `账号会话已被上游吊销 → 禁用并等待重新登录 uid=${uid.slice(0, 8)}${enterpriseSession ? '（企业空间会话）' : ''}`, 'warn')
   // 多号接连命中 → 网关级拦截，终止轮转交由上层回退（口径同 WAF IP 级门）
   return r.gateway401Gate.noteWaf(uid)
 }

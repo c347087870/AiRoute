@@ -221,13 +221,25 @@ function isWafBlocked(status, body) {
 
 // 是否边缘网关（APISIX/openresty）返回的 HTML 401。
 // 双特征判定（同 TraeWorkAssistant PR #279）：必须是 HTML 文档，且带网关指纹或
-// 标准 401 标题。JSON body 里孤立出现关键词不算，防止把真实 token 失效误判成网关拦截；
-// 实测这类边缘 HTML 401 虽常带 invalid_token/revoked 头，本质是请求形态被风控拒绝。
+// 标准 401 标题。JSON body 里孤立出现关键词不算，防止把真实 token 失效误判成网关拦截。
 function isEdgeHtml401(status, body) {
   if (status !== 401) return false
   const s = String(body || '').toLowerCase()
   const htmlDoc = s.includes('<html') || s.includes('<!doctype html')
   return htmlDoc && (s.includes('openresty') || s.includes('apisix') || s.includes('authorization required'))
+}
+
+// WWW-Authenticate 里是否**显式**判定 access token 无效。
+// 实测（2026-12-28，APISIX/3.9.1）：
+//   WWW-Authenticate: Bearer realm="copilot", error="invalid_token",
+//                     error_description="invalid token"
+// 这是鉴权层对令牌的明确否决，与「HTML 401 = 请求形态被风控」是两码事：
+// 同一批账号的 refresh 同步回 `invalid_grant: refresh token revoked`，
+// 说明凭证真的死了。把这种 401 也当风控瞬时拦截，会让死号每轮白打一次，
+// 面板永远只显示「网关 401」而不提示重新登录。
+function isInvalidTokenChallenge(wwwAuth) {
+  const s = String(wwwAuth || '').toLowerCase()
+  return s.includes('invalid_token') || s.includes('invalid token')
 }
 
 // 取响应头里的 WWW-Authenticate（大小写不敏感；axios / node fetch 都是小写键，
@@ -436,7 +448,7 @@ const GATEWAY_HINTS = {
   [ERR_KIND.SOFT_RATE]: 'rate limited by upstream; retry after reset',
   [ERR_KIND.ACCOUNT_FAULT]: 'account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account',
   [ERR_KIND.SESSION_DEAD]: 'account session expired at upstream; the account is disabled until re-login',
-  [ERR_KIND.GATEWAY_UNAUTHORIZED]: 'upstream gateway rejected the access token (401); if it says the session was revoked the account must be re-logged in',
+  [ERR_KIND.GATEWAY_UNAUTHORIZED]: 'upstream gateway rejected the access token (401); if it says the session was revoked the account must be re-logged in (enterprise-space sessions cannot chat, re-login after leaving the enterprise space)',
   [ERR_KIND.HARD_CREDIT]: 'account credits exhausted at upstream; waiting for daily check-in to restore',
   [ERR_KIND.MODEL_BLOCKED]: 'upstream has no such model on this backend; switch model or retry on another account',
   [ERR_KIND.CHANNEL_REFUSED]: 'upstream rejected this channel request (it did not look like an official client); the account itself is healthy and the gateway keeps rotating',
@@ -528,6 +540,7 @@ module.exports = {
   isSessionRevoked,
   isRevokedBody,
   isEdgeHtml401,
+  isInvalidTokenChallenge,
   truncateMsg,
   NO_HEALTHY_HINT,
   NO_HEALTHY_CODE,

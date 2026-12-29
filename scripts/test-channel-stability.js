@@ -16,6 +16,10 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+// 本文件断言的是旧 SOLO 协议（llm_utils_chat）的错误处置：线上已全量切到 chat_v3
+// 的 agent-v3 通道（旧端点被上游整族封锁），这里显式切回旧协议再验一遍回归。
+process.env.AIROUTE_TRAE_LEGACY_PROTOCOL = '1'
+
 const root = path.join(__dirname, '..')
 const { createPluginContext } = require(path.join(root, 'server', 'channels', 'plugin-api'))
 const accounts = require(path.join(root, 'server', 'channels', 'shared', 'accounts'))

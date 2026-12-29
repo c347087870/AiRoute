@@ -92,7 +92,7 @@
             <template v-if="provider.type === 'channel'">
               <span class="meta-item">
                 <span class="meta-label">来源</span>
-                <span class="meta-value meta-prose">账号渠道（Trae / Qoder 国内版 / Qoder 国际版 / WorkBuddy 国内版 / WorkBuddy 国际版）</span>
+                <span class="meta-value meta-prose">账号渠道（Trae / Qoder 国内版 / Qoder 国际版 / WorkBuddy 国内版 / WorkBuddy 国际版 / 豆包工作）</span>
               </span>
               <span class="meta-item">
                 <span class="meta-label">账号</span>

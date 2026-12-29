@@ -13,6 +13,10 @@ const assert = require('assert')
 const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
+
+// 本文件验的是旧 SOLO 协议的纯逻辑（4011 冷却、请求体形态等）。线上已全量切到
+// chat_v3 的 agent-v3 通道，这里显式切回旧协议再跑。
+process.env.AIROUTE_TRAE_LEGACY_PROTOCOL = '1'
 const protocol = require('../server/channels/plugins/trae/protocol')
 const sanitize = require('../server/channels/plugins/trae/sanitize')
 const settingsModule = require('../server/channels/settings')
