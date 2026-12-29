@@ -1729,6 +1729,13 @@ function startOauthPolling() {
       const data = await wbOauthPoll(oauth.value.state)
       if (data.done) {
         stopOauthPolling()
+        // done 但 ok:false = 终局失败（企业空间令牌被拒 / state 过期等），
+        // 必须把原因抛给用户，不能默默收起面板。
+        if (data.ok === false) {
+          oauth.value = null
+          showToast('登录未完成: ' + (data.error || data.message || '请重新发起登录'), 'error')
+          return
+        }
         const realmLabel = data.realm === 'global' ? '国际版' : '国内版'
         const extra = data.realm === 'global' ? '（国际版无签到与成长任务）' : ''
         oauth.value = null

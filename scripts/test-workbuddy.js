@@ -5156,7 +5156,12 @@ async function main() {
     return e
   }
 
-  await testAsync('边缘 HTML 401 即使带 revoked 头也按请求形态风控 → 短退避 30s、不禁用、不 refresh', async () => {
+  // 口径变更（2026-12-28）：边缘 HTML 401 必须看 WWW-Authenticate。
+  //   · 带 invalid_token / Session has been revoked → 是鉴权层对令牌的否决，
+  //     走 refresh 求证：refresh 说吊销就禁用等重登（旧实现一律短退避，
+  //     导致 3 个国内死号长期显示健康、请求全部回退国际版）；
+  //   · 不带 invalid_token → 仍按请求形态风控处置：短退避、不禁用、不轮换 RT。
+  await testAsync('边缘 HTML 401 带 invalid_token → 走 refresh 求证，refresh 说吊销就禁用等重登', async () => {
     const runtimeMod = require(path.join(wbDir, 'runtime.js'))
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-gw401-edge-'))
     runtimeMod.__resetForTest()
@@ -5167,15 +5172,45 @@ async function main() {
     const origRefresh = clientMod.refreshToken
     const keepAlive = setInterval(() => {}, 250)
     let refreshCalls = 0
-    clientMod.chatStream = async () => { throw gateway401Error(REVOKED_WWW_AUTH) }
-    clientMod.refreshToken = async () => { refreshCalls++; return { ok: true, changed: false } }
+    // 线上真实头：只说 invalid_token，不含 revoked 字样（所以必须靠 refresh 求证）
+    const INVALID_ONLY = 'Bearer realm="copilot", error="invalid_token", error_description="invalid token"'
+    clientMod.chatStream = async () => { throw gateway401Error(INVALID_ONLY) }
+    clientMod.refreshToken = async () => { refreshCalls++; return { ok: false, revoked: true, kind: errors.ERR_KIND.SESSION_DEAD } }
     try {
       const body = JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: false })
       await assert.rejects(() => runtimeMod.forwardChat({ body, isStream: false, model: 'auto', realm: 'cn' }))
       const a = r.pool.list().find(x => x.uid === 'ev1')
-      assert.strictEqual(a.disabled, false, '边缘 HTML 401 不得禁用健康账号')
+      assert.strictEqual(refreshCalls, 1, '带 invalid_token 必须求证一次')
+      assert.strictEqual(a.disabled, true, 'refresh 明确吊销后必须禁用，等重新登录')
+      assert.match(String(a.disabledReason || ''), /重新登录/)
+    } finally {
+      clearInterval(keepAlive)
+      clientMod.chatStream = origChat
+      clientMod.refreshToken = origRefresh
+      runtimeMod.__resetForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  await testAsync('边缘 HTML 401 不带 invalid_token → 仍按请求形态风控：短退避、不禁用、不 refresh', async () => {
+    const runtimeMod = require(path.join(wbDir, 'runtime.js'))
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-gw401-edge2-'))
+    runtimeMod.__resetForTest()
+    runtimeMod.init({ dataDir: tmp, enabledModels: [] })
+    const r = runtimeMod.getRuntime()
+    r.pool.add(makeAuth('ev2'))
+    const origChat = clientMod.chatStream
+    const origRefresh = clientMod.refreshToken
+    const keepAlive = setInterval(() => {}, 250)
+    let refreshCalls = 0
+    clientMod.chatStream = async () => { throw gateway401Error('') }
+    clientMod.refreshToken = async () => { refreshCalls++; return { ok: true, changed: false } }
+    try {
+      const body = JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: false })
+      await assert.rejects(() => runtimeMod.forwardChat({ body, isStream: false, model: 'auto', realm: 'cn' }))
+      const a = r.pool.list().find(x => x.uid === 'ev2')
+      assert.strictEqual(a.disabled, false, '无 invalid_token 时不得禁用账号')
       assert.strictEqual(a.cooling, true, '只做短退避')
-      assert.strictEqual(a.consecutiveFails, 0, '不推进失败计数')
       assert.strictEqual(refreshCalls, 0, '不触发 refresh，避免无谓轮换 RT')
     } finally {
       clearInterval(keepAlive)

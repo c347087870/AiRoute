@@ -2,6 +2,36 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.5.0] - 2026-12-29
+
+渠道稳定性与工具调用专项：Trae 全量切到 chat_v3 智能体通道并补齐工具调用，豆包工作修复测试残留会话、人工验证误触发与 Cookie 轮换丢失，WorkBuddy 修好登录终局失败卡「等待中」与死号不提示重登；README 与界面文案补上豆包渠道说明。
+
+### 新增
+
+- **Trae 工具调用**：chat_v3 的 `create_agent_task` 不把 `mcp_tool_list` 交给模型，改为提示桥接——把工具清单和 `<opencode_tool_call>{"name":..,"input":..}</opencode_tool_call>` 格式写进系统提示，响应侧从流式文本中拆出桥接块还原成标准 `tool_calls`（支持 `tool_choice`、`parallel_tool_calls=false`，半截标签缓冲，坏块原样当文本）；模型写代码 + `execute_code` 工具调用 + 回传结果三轮验证通过
+- **豆包渠道说明**：README 简介、应用内教程、模型来源页与仓库简介补充豆包工作的登录方式、桌面端请求形态、多号轮转 / 并发闸门、人工验证窗口与测试不残留会话等说明
+
+### 修复
+
+- **Trae 全模型统一切 chat_v3**：旧 SOLO 端点 `llm_utils_chat` 被上游整族封锁（`4011 access_rejected`，与账号无关），`kimi-k3.2-flash` 等全部模型改走 `create_agent_task`（`agent_type/function=chat_v3`、`mode_type=0`、`is_solo_mode=false`、`session_type=chat`）；`history` 收尾正文与 `thought` 增量按已发内容对齐，不再重复吐同一段回答
+- **Trae access_rejected 不再误判账号限流**：接口族级 4011 只换号、不冷却账号、不记熔断、不标模型不可用，并给出「接口族被拒，与账号限流无关」的准确报错；`4001 config item is empty` 只记该模型不可用，不动账号状态
+- **WorkBuddy 登录不再卡「等待中」**：OAuth 轮询遇到终局失败（state 过期、uid 非法、企业空间令牌被拒）返回 `done:true, ok:false` 与原因，渠道账号页、账号池页与引导页直接显示失败原因并停止等待
+- **WorkBuddy 企业空间会话**：`token_source=enterprise_switch` 的令牌落盘前用最小 chat 请求实测，确认 `401 invalid_token` 就拒收并提示先退出企业空间再重新登录；已落盘的死号在停用原因里写明企业空间成因
+- **WorkBuddy 边缘 HTML 401 分型处置**：带 `invalid_token` 声明的 401 是鉴权层否决令牌，走 refresh 求证，refresh 确认吊销就禁用账号并提示重新登录；不带 `invalid_token` 的仍按请求形态风控短退避 30 秒
+- **豆包测试残留会话**：渠道测试 / 启动巡检标记 `ephemeral`，不进会话复用登记、结束即删上游会话；复用会话覆盖或出错时连带删除旧的豆包服务端会话，侧边栏不再堆重复的「ping测试」
+- **豆包人工验证误触发**：请求 `fp` 改为与 Cookie 里的 `s_v_web_id` 严格一致、查询参数补随机 `web_tab_id`、chat 请求头补 `Accept` / `Agw-Js-Conv: str, str` / `last-event-id` / `x-flow-trace`；默认最小请求间隔 1.5 秒（`DOUBAO_MIN_GAP_MS` 可调）；`ready()` 与模型目录缓存从 60 秒延长到 10 分钟，减少重复握手
+- **豆包 Cookie 轮换与登录态失效**：`Set-Cookie` 轮换的 Cookie 回写凭据文件；Cookie 归一化去前导点、同名轮换只保留最新一份，避免拼出两条同名 Cookie；登录态失效停用时顺手清掉「需验证」标记，账号全停用给出明确原因
+
+### 文档
+
+- README 简介与「账号渠道」章节加入豆包工作；修正快速开始、连通性测试与 Auto 策略里仍写「渠道账号 → 模型」等旧入口路径；常见问题新增豆包「去验证」处理
+- 应用内「使用教程」与「模型来源 → 来源配置」渠道清单补上豆包工作；`AGENTS.md` 目录说明与 `package.json` 描述同步
+
+### 测试
+
+- `npm test` 全部套件通过，`npm run test:e2e` 60 / 60 通过
+- 7 个渠道模型（workbuddy / workbuddy-global / trae ×2 / doubao ×3）写代码 + 工具调用联合检测 35 / 35 通过
+
 ## [2.4.1] - 2026-12-22
 
 全渠道稳定性专项：Trae、WorkBuddy（国内版/国际版）、Qoder（国际版/国内版）、豆包工作逐一加固，重点修复风控误判、会话吊销、限流分级与人工验证误触发，并统一补齐界面验证入口与模型状态刷新。

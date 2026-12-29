@@ -168,9 +168,29 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
   // preserveVerify：验证窗口打开期间同步 Cookie 时保留「需验证」标记和冷却，
 // 只在窗口关闭后由 watchVerifyWindow 统一清除；否则页面自己刷新一个 Cookie
 // 就会让面板上的验证提示提前消失。
+  // 上游轮换 Cookie（Set-Cookie）时的落盘回调：只写凭据文件，不重建 session，
+  // 避免把内存里的 jar / ready 状态清掉。
+  function sessionCookieSink(uid) {
+    let lastKey = ''
+    return (cookies) => {
+      if (!uid || !cookies?.length) return
+      const key = cookieKeyOf(cookies)
+      if (!key || key === lastKey) return
+      lastKey = key
+      const latest = accounts.getCredential(dataDir, PROVIDER, uid)
+      if (!latest) return
+      if (cookieKeyOf(latest.cookies || []) === key) return
+      accounts.setCredential(dataDir, PROVIDER, uid, {
+        ...latest,
+        cookies,
+        clientInfo: mergeClientInfo(latest.clientInfo, cookies),
+      })
+    }
+  }
+
   function saveBinding(binding, { preserveVerify = false } = {}) {
     accounts.setCredential(dataDir, PROVIDER, binding.uid, binding)
-    sessions.set(binding.uid, new DesktopSession(binding))
+    sessions.set(binding.uid, new DesktopSession(binding, { onCookiesChanged: sessionCookieSink(binding.uid) }))
     if (preserveVerify) {
       updateAccount(binding.uid, { name: binding.name || binding.uid })
       return
@@ -192,7 +212,7 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
     if (session) return session
     const binding = accounts.getCredential(dataDir, PROVIDER, uid)
     if (!binding) throw new ProviderError('豆包账号未登录或凭据丢失，请重新添加账号。', 401, 'sign_in_required', { signIn: 'expired' })
-    session = new DesktopSession(binding)
+    session = new DesktopSession(binding, { onCookiesChanged: sessionCookieSink(uid) })
     sessions.set(uid, session)
     return session
   }
@@ -356,6 +376,8 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
   async function complete(request, onChunk, signal) {
     const model = String(request.model || '').replace(/^doubao\//, '').replace(/^doubao-/, '')
     const body = { ...(request.openAi || {}), model, stream: true }
+    // 渠道测试 / 巡检的一次性调用：告诉 chat() 用完就把上游会话删掉，不进会话复用登记
+    if (request.ephemeral === true) body._airoute_ephemeral = true
     const usable = listAccounts().filter(row => row.enabled !== false && row.hasCredential)
     const candidates = usable.filter(row => blockedLeft(row.uid) === 0)
     if (!candidates.length) {
@@ -366,6 +388,12 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
           `豆包工作的账号都在冷却中，约 ${Math.ceil(Math.min(...cooling) / 60000)} 分钟后恢复`,
           429, 'rate_limited',
         )
+      }
+      // 有账号但都被停用：多半是登录态过期。直接说清，别让用户以为没加过号。
+      const disabled = listAccounts().filter(row => row.enabled === false)
+      if (disabled.length) {
+        const reason = disabled.find(row => row.disabledReason)?.disabledReason || '账号已停用'
+        throw new ProviderError(`豆包工作的账号已停用：${reason}`, 401, 'sign_in_required')
       }
       throw new ProviderError('豆包工作还没有登录账号，请先在渠道面板添加账号。', 401, 'sign_in_required')
     }
@@ -418,6 +446,9 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
           // 登录态被上游判死：停用并写明原因。不停用的话这个号会一直留在候选里，
           // 每个请求都要白跑一次 initialize()（两次上游调用）才失败。
           sessions.delete(row.uid)
+          // 顺手清掉「需验证」：登录态过期是另一码事，留着它面板会一直显示「去验证」，
+          // 用户按提示去开验证窗口也修不好，还会把真正的「重新登录」提示盖住。
+          clearVerifyRequired(row.uid)
           updateAccount(row.uid, { enabled: false, disabledReason: '登录态已失效，需要重新登录（浏览器登录或粘贴 Cookie）' })
           logger.warn?.(`[doubao] 账号 ${row.uid} 登录态已失效，已停用`)
         } else if (error?.code === 'quota_exhausted' || error?.code === 'rate_limited') {
@@ -501,7 +532,7 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
     blockedUntil.delete(uid)
     clearVerifyRequired(uid)
     const latest = accounts.getCredential(dataDir, PROVIDER, uid)
-    if (latest) sessions.set(uid, new DesktopSession(latest))
+    if (latest) sessions.set(uid, new DesktopSession(latest, { onCookiesChanged: sessionCookieSink(uid) }))
     notify()
   }
 
@@ -596,7 +627,6 @@ function createDoubao({ dataDir, logger = console, credentials, settings, versio
           clientInfo: session.clientInfo || {},
           clientVersion: session.clientVersion || '',
         })
-        sessions.set(session.uid, session)
         record.uid = session.uid
         record.phase = 'done'
       } catch (error) {

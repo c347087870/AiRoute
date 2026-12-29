@@ -666,7 +666,14 @@ function createOwnedRuntime({ dataDir, logger = console, onChanged, settings }) 
       if (!instance) {
         throw Object.assign(new Error(providerError(provider)), { statusCode: 404 })
       }
-      return instance.backend.complete(provider, { provider, model, openAi: request.openAi, maxContext: request.maxContext }, onChunk, signal)
+      return instance.backend.complete(provider, {
+        provider,
+        model,
+        openAi: request.openAi,
+        maxContext: request.maxContext,
+        // 渠道测试 / 启动巡检这类一次性调用：会在服务端留会话的渠道（豆包）用完即删
+        ephemeral: request.ephemeral === true,
+      }, onChunk, signal)
     },
     importLegacyAccounts,
     // 渠道运行参数：宿主与插件共读一份（面板内页写它）
