@@ -1,6 +1,6 @@
 {
   "name": "aiRoute",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "把 WorkBuddy / Trae / Qoder / 豆包账号变成本地 LLM 网关的多模型调度工具",
   "private": true,
   "main": "app/main/main.js",

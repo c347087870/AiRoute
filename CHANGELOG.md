@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.5.1] - 2027-01-01
+
+安全清理：旧版渠道打包产物中的微信开放平台 AppID 已不在当前源码与发布产物中，GitHub 密钥扫描告警已关闭。
+
+### 安全
+
+- **关闭 GitHub 密钥扫描告警**：`Tencent WeChat API App ID` 来自 2.4 之前旧打包文件 `server/channels/business.mjs` 的历史提交；该文件已在渠道插件化重构中删除，当前 `main` 源码与发布产物都不含该 AppID。该值只是微信扫码登录的公开应用标识，不是私密密钥，告警已按误报关闭
+- **保留旧渠道包移除校验**：`verify-channels.js` 继续拦截 `server/channels/business.mjs` 等旧产物回流
+
 ## [2.5.0] - 2026-12-29
 
 渠道稳定性与工具调用专项：Trae 全量切到 chat_v3 智能体通道并补齐工具调用，豆包工作修复测试残留会话、人工验证误触发与 Cookie 轮换丢失，WorkBuddy 修好登录终局失败卡「等待中」与死号不提示重登；README 与界面文案补上豆包渠道说明。
