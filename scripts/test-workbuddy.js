@@ -644,14 +644,15 @@ async function main() {
   })
 
   test('积分聚合：Cycle / Capacity 口径不混用 + 到期解析', () => {
+    const futureDay = days => new Date(Date.now() + days * 86400000).toISOString()
     const env = {
       code: 0,
       data: {
         Response: {
           Data: {
             Accounts: [
-              { PackageName: '包A', CapacityRemain: 300, CapacityUsed: 100, CapacitySize: 400, CycleEndTime: '2026-12-31 12:00:00' },
-              { PackageName: '包B', CycleCapacitySize: 500, CycleCapacityRemain: 0, CycleCapacityUsed: 500, CycleEndTime: '2026-10-01 00:00:00' }
+              { PackageName: '包A', CapacityRemain: 300, CapacityUsed: 100, CapacitySize: 400, CycleEndTime: futureDay(2) },
+              { PackageName: '包B', CycleCapacitySize: 500, CycleCapacityRemain: 0, CycleCapacityUsed: 500, CycleEndTime: futureDay(10) }
             ]
           }
         }
@@ -3652,7 +3653,7 @@ async function main() {
               { id: 'glm-5.2', name: 'GLM-5.2', credits: 'x0.79' }
             ],
             modelPromotions: [
-              { id: 'hy4-flash-free-trial-202612', kind: 'discount', enabled: true, priority: 200, badge: { color: '#FF0000', label: '限时免费' }, discount: { discountedCredits: '0x', displayMode: 'replace', factor: 0 }, schedule: { timezone: 'Asia/Shanghai', validFrom: '2026-12-01T00:00:00+08:00', validUntil: '2027-01-01T00:00:00+08:00' }, modelIds: ['hy4flash-free'] },
+              { id: 'hy4-flash-free-trial-202612', kind: 'discount', enabled: true, priority: 200, badge: { color: '#FF0000', label: '限时免费' }, discount: { discountedCredits: '0x', displayMode: 'replace', factor: 0 }, schedule: { timezone: 'Asia/Shanghai', validFrom: new Date(Date.now() - 30 * 86400000).toISOString(), validUntil: new Date(Date.now() + 30 * 86400000).toISOString() }, modelIds: ['hy4flash-free'] },
               { id: 'glm-52-night-discount-202607', kind: 'discount', enabled: true, priority: 100, badge: { color: '#1E90FF', label: '夜间折扣' }, discount: { discountedCredits: '0.50x', displayMode: 'strikethrough', factor: 0.5 }, schedule: { timezone: 'Asia/Shanghai', daily: [{ start: '23:00', end: '7:50' }] }, modelIds: ['glm-5.2'] }
             ]
           }
@@ -3902,7 +3903,8 @@ async function main() {
       assert.ok(req(range.week) >= req(range.day))
       assert.ok(req(range.month) >= req(range.week))
       assert.ok(req(range.quarter) >= req(range.month))
-      assert.ok(req(range.year) >= req(range.quarter))
+      // 1~2 月的近三月会跨到去年，本年与近三月不构成包含关系，3 月起再校验单调
+      if (m >= 2) assert.ok(req(range.year) >= req(range.quarter))
 
       // 月汇总的保留期独立于按日明细：35 天前的按日桶会被清，
       // 但月桶要留够「本年 + 近三月」（30 个月前的才清）
